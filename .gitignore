@@ -1,0 +1,20 @@
+# Dependencies & Build Output
+node_modules/
+dist/
+dist-ssr/
+
+# Local Environment & Logs
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# Editor & OS Files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Local Private Notes
+参赛提交与演示指南.md

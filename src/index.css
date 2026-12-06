@@ -1,0 +1,115 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+@layer base {
+  :root {
+    --campus-bg: #f3f8ff;
+    --campus-surface: rgba(255, 255, 255, 0.88);
+  }
+
+  html {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #f3f9ff;
+    background-image:
+      radial-gradient(ellipse 75% 45% at 15% 0%, rgba(56, 189, 248, 0.14), transparent 70%),
+      radial-gradient(ellipse 65% 40% at 88% 4%, rgba(45, 212, 191, 0.14), transparent 70%),
+      linear-gradient(180deg, #f2f8ff 0%, #f7fbff 55%, #f2fcf9 100%);
+    background-repeat: no-repeat;
+    color: #0f172a;
+    min-height: 100vh;
+  }
+}
+
+/* Custom soft scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+}
+
+/* 3D Flashcard Flip */
+.card-perspective {
+  perspective: 1400px;
+}
+
+.card-inner-3d {
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.card-inner-3d.is-flipped {
+  transform: rotateY(180deg);
+}
+
+.card-face {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.card-face-back {
+  transform: rotateY(180deg);
+}
+
+/* Citation highlight flash */
+@keyframes citeFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(14, 165, 233, 0.55);
+    background-color: rgba(224, 242, 254, 0.95);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(14, 165, 233, 0.12);
+    background-color: rgba(224, 242, 254, 0.75);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(14, 165, 233, 0);
+  }
+}
+
+.animate-cite-flash {
+  animation: citeFlash 1.6s ease-out;
+}
+
+/* Subtle floating animation for decorative accents */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeSlideUp 0.32s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* KaTeX polish */
+.katex-display {
+  margin: 0.5rem 0 !important;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+.katex {
+  font-size: 1.04em;
+}
