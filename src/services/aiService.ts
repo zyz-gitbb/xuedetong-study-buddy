@@ -3,7 +3,7 @@ import type {
   PrerequisiteNode, PresetQAItem, QuizQuestion, SectionBlock, TutorMode,
 } from '../types';
 import { buildOfflineCourseFromText, prepareCourseDigestForAI } from './fileParser';
-import { detectOneBasedQuizBatch, resolveQuizCorrectIndex, stripOptionPrefix } from './quizUtils';
+import { detectOneBasedQuizBatch, normalizeMathPreservingOption, resolveQuizCorrectIndex, stripOptionPrefix } from './quizUtils';
 
 export const AI_PROVIDER_PRESETS: ReadonlyArray<{
   id: Exclude<AIProviderId, 'offline'>;
@@ -58,6 +58,41 @@ function parseJson(text: string): unknown {
   }
 }
 
+function isLikelyClosingJsonQuote(input: string, quoteIndex: number): boolean {
+  let j = quoteIndex + 1;
+  while (j < input.length && (input[j] === ' ' || input[j] === '\t' || input[j] === '\r' || input[j] === '\n')) {
+    j++;
+  }
+  if (j >= input.length) return true;
+  const next = input[j];
+  if (next === '}' || next === ']') return true;
+  if (next === ',' || next === ':') {
+    let k = j + 1;
+    while (k < input.length && (input[k] === ' ' || input[k] === '\t' || input[k] === '\r' || input[k] === '\n')) {
+      k++;
+    }
+    if (k >= input.length) return true;
+    const afterSep = input[k];
+    if (next === ':') {
+      return afterSep === '"' || afterSep === '{' || afterSep === '[' || afterSep === '-' || /[0-9tfn]/u.test(afterSep);
+    }
+    return (
+      afterSep === '"'
+      || afterSep === '{'
+      || afterSep === '['
+      || afterSep === '}'
+      || afterSep === ']'
+      || afterSep === '-'
+      || /[0-9tfn]/u.test(afterSep)
+    );
+  }
+  if (next === '"' && input.slice(quoteIndex + 1, j).includes('\n')) {
+    const rest = input.slice(j);
+    if (/^"[A-Za-z_][A-Za-z0-9_]*"\s*:/u.test(rest)) return true;
+  }
+  return false;
+}
+
 function repairJsonText(input: string): string {
   let out = '';
   let inString = false;
@@ -79,8 +114,12 @@ function repairJsonText(input: string): string {
 
     // Inside a JSON string literal
     if (ch === '"') {
-      inString = false;
-      out += ch;
+      if (isLikelyClosingJsonQuote(input, index)) {
+        inString = false;
+        out += ch;
+      } else {
+        out += '\\"';
+      }
       index++;
       continue;
     }
@@ -1531,13 +1570,85 @@ export function createFlashcardFromMistake(question: QuizQuestion, isCorrect = f
   });
 }
 
-function rankConcepts(course: Course, focusConceptId: string | undefined, existing: Array<{ conceptId: string }>): ConceptNode[] {
+function rankConcepts(
+  course: Course,
+  focusConceptId: string | undefined,
+  existing: Array<{ conceptId: string }>,
+  preferConceptIds?: readonly string[],
+  rotationOffset = 0,
+): ConceptNode[] {
   const counts = new Map<string, number>();
   for (const item of existing) counts.set(item.conceptId, (counts.get(item.conceptId) ?? 0) + 1);
   const sectionIds = new Set(course.sections.map(({ id }) => id));
   const concepts = course.concepts.filter(({ sectionId }) => sectionIds.has(sectionId));
   const focus = concepts.find(({ id }) => id === focusConceptId);
-  return focus ? [focus] : concepts.sort((first, second) => (counts.get(first.id) ?? 0) - (counts.get(second.id) ?? 0));
+  if (focus) return [focus];
+
+  const preferredSet = preferConceptIds && preferConceptIds.length > 0 ? new Set(preferConceptIds) : null;
+  const orderMap = new Map(concepts.map((c, idx) => [c.id, idx]));
+  const total = Math.max(concepts.length, 1);
+
+  return [...concepts].sort((first, second) => {
+    if (preferredSet) {
+      const aPref = preferredSet.has(first.id) ? 0 : 1;
+      const bPref = preferredSet.has(second.id) ? 0 : 1;
+      if (aPref !== bPref) return aPref - bPref;
+    }
+    const countDiff = (counts.get(first.id) ?? 0) - (counts.get(second.id) ?? 0);
+    if (countDiff !== 0) return countDiff;
+    const aRot = ((orderMap.get(first.id) ?? 0) + rotationOffset) % total;
+    const bRot = ((orderMap.get(second.id) ?? 0) + rotationOffset) % total;
+    return aRot - bRot;
+  });
+}
+
+function extractMathSignatures(text: string): Set<string> {
+  const sigs = new Set<string>();
+  const nfkc = text.normalize('NFKC').replace(/[−–—]/gu, '-');
+
+  // 1. Capture inline / block LaTeX formulas (strip outer $ and whitespace, preserve signs/operators/brackets)
+  const mathSpans = nfkc.match(/\$\$[\s\S]+?\$\$|\$[^$\n]+\$/gu) ?? [];
+  for (const span of mathSpans) {
+    const norm = normalizeMathPreservingOption(span);
+    if (norm.length >= 2) sigs.add(`m:${norm}`);
+  }
+
+  // 2. Capture explicit intervals, powers, equations, inequalities, and numbers (including signed/decimal/fraction)
+  const exprMatches =
+    nfkc.match(
+      /[([][^\s()[\]{}]{1,14}[)\]]|[a-zA-Z]\s*['′]?\s*\([^)\n]{1,10}\)\s*[=<>≤≥≠]\s*[^\s，,。；;]{1,14}|-?\d+(?:\.\d+)?(?:\/\d+)?/gu,
+    ) ?? [];
+  for (const m of exprMatches) {
+    const norm = m.toLowerCase().replace(/\s+/gu, '');
+    if (norm) sigs.add(`e:${norm}`);
+  }
+
+  return sigs;
+}
+
+function compareMathProblemSignatures(
+  a: string,
+  b: string,
+): { distinct: boolean; sameConcreteProblem: boolean } {
+  const sigA = extractMathSignatures(a);
+  const sigB = extractMathSignatures(b);
+  if (sigA.size === 0 || sigB.size === 0) {
+    return { distinct: false, sameConcreteProblem: false };
+  }
+
+  let inter = 0;
+  for (const s of sigA) {
+    if (sigB.has(s)) inter++;
+  }
+  const union = sigA.size + sigB.size - inter;
+  const jaccard = union > 0 ? inter / union : 0;
+  const containment = inter / Math.min(sigA.size, sigB.size);
+
+  // Two calculation/formula questions with genuinely different numbers, functions, intervals, or operators
+  const distinct = jaccard < 0.55 && containment < 0.8;
+  // Two paraphrases sharing the exact same multi-part concrete math setup (e.g. same function + interval + variable)
+  const sameConcreteProblem = inter >= 2 && jaccard >= 0.75;
+  return { distinct, sameConcreteProblem };
 }
 
 function bigramSet(text: string, ignoredTokens?: ReadonlySet<string>): Set<string> {
@@ -1615,16 +1726,39 @@ function collectCommonCourseTokens(existing: QuizQuestion[], courseTitle?: strin
   }
   const realQuestions = existing.filter((item) => !isOfflineBoilerplateQuiz(item));
   if (realQuestions.length < 4) return common;
+
   const docFreq = new Map<string, number>();
+  const conceptDocFreq = new Map<string, Map<string, number>>();
+  const conceptTotals = new Map<string, number>();
+
   for (const item of realQuestions) {
-    for (const tok of bigramSet(item.question)) {
+    const toks = bigramSet(item.question);
+    conceptTotals.set(item.conceptId, (conceptTotals.get(item.conceptId) ?? 0) + 1);
+    let cMap = conceptDocFreq.get(item.conceptId);
+    if (!cMap) {
+      cMap = new Map<string, number>();
+      conceptDocFreq.set(item.conceptId, cMap);
+    }
+    for (const tok of toks) {
       docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1);
+      cMap.set(tok, (cMap.get(tok) ?? 0) + 1);
     }
   }
-  // Tokens appearing in >= 40% of existing questions (e.g. "80c51", "单片", "片机", "矩阵") are domain boilerplate
-  const threshold = Math.max(3, Math.ceil(realQuestions.length * 0.4));
+
+  // Course-wide domain boilerplate (appears in >= 35% of existing questions)
+  const threshold = Math.max(3, Math.ceil(realQuestions.length * 0.35));
   for (const [tok, freq] of docFreq.entries()) {
     if (freq >= threshold) common.add(tok);
+  }
+
+  // Per-concept boilerplate when a single concept already has >= 5 questions (e.g. "拉格朗日", "中值定理", "泰勒公式")
+  for (const [conceptId, cMap] of conceptDocFreq.entries()) {
+    const cTotal = conceptTotals.get(conceptId) ?? 0;
+    if (cTotal < 5) continue;
+    const cThreshold = Math.max(4, Math.ceil(cTotal * 0.6));
+    for (const [tok, freq] of cMap.entries()) {
+      if (freq >= cThreshold) common.add(tok);
+    }
   }
   return common;
 }
@@ -1636,18 +1770,28 @@ export function isDuplicateQuiz(
   relaxed = false,
 ): boolean {
   const ignored = commonTokens ?? collectCommonCourseTokens(existing);
+  const mathCandQ = normalizeMathPreservingOption(candidate.question);
   const normCandQ = normalize(candidate.question);
   const candAns = candidate.options[candidate.correctIndex] ?? '';
+  const mathCandAns = normalizeMathPreservingOption(candAns);
   const normCandAns = normalize(candAns);
   const candIsBooleanAns = normCandAns === '正确' || normCandAns === '错误';
   const candCombo = `${candidate.question} ${candAns}`;
 
   return existing.some((item) => {
+    const mathItemQ = normalizeMathPreservingOption(item.question);
     const normItemQ = normalize(item.question);
-    if (!normCandQ || !normItemQ) return false;
-    if (normCandQ === normItemQ) return true;
+    if (!mathCandQ || !mathItemQ) return false;
+    if (mathCandQ === mathItemQ) return true;
+
+    const { distinct: distinctMath, sameConcreteProblem } = compareMathProblemSignatures(
+      candidate.question,
+      item.question,
+    );
+
     if (
-      Math.min(normCandQ.length, normItemQ.length) >= 18
+      !distinctMath
+      && Math.min(normCandQ.length, normItemQ.length) >= 18
       && (normCandQ.includes(normItemQ) || normItemQ.includes(normCandQ))
     ) {
       return true;
@@ -1658,37 +1802,49 @@ export function isDuplicateQuiz(
     // Offline fallback boilerplate questions have huge 240-char summary answers & tiny generic stems;
     // never let them falsely kill genuine specific AI questions!
     if (isOfflineBoilerplateQuiz(item) || relaxed) {
-      return qSim.jaccard >= 0.72;
+      return !distinctMath && qSim.jaccard >= 0.76;
+    }
+
+    // Distinct concrete math/numerical problems (e.g., different functions, intervals, or eigenvalues)
+    // should not be killed by shared Chinese template words unless the stem itself is virtually identical.
+    if (distinctMath) {
+      return false;
     }
 
     // 1. Nearly identical question stem even if answer wording differs
-    if (qSim.jaccard >= 0.65 || (qSim.containment >= 0.82 && qSim.jaccard >= 0.48)) {
+    if (qSim.jaccard >= 0.68 || (qSim.containment >= 0.84 && qSim.jaccard >= 0.50)) {
       return true;
     }
 
     // 2. Paraphrased question targeting the SAME specific (non-boolean) answer
     const itemAns = item.options[item.correctIndex] ?? '';
+    const mathItemAns = normalizeMathPreservingOption(itemAns);
     const normItemAns = normalize(itemAns);
     const itemIsBooleanAns = normItemAns === '正确' || normItemAns === '错误';
-    if (!candIsBooleanAns && !itemIsBooleanAns && normCandAns && normItemAns) {
-      const minAnsLen = Math.min(normCandAns.length, normItemAns.length);
-      const maxAnsLen = Math.max(normCandAns.length, normItemAns.length);
+    if (!candIsBooleanAns && !itemIsBooleanAns && mathCandAns && mathItemAns) {
+      const minAnsLen = Math.min(mathCandAns.length, mathItemAns.length);
+      const maxAnsLen = Math.max(mathCandAns.length, mathItemAns.length);
       const comparableLen = maxAnsLen <= minAnsLen * 2.2;
       const aSim = similarityScores(candAns, itemAns, ignored);
       const sameAnswer =
-        normCandAns === normItemAns
-        || (comparableLen && minAnsLen >= 4 && (normCandAns.includes(normItemAns) || normItemAns.includes(normCandAns)))
-        || (comparableLen && aSim.containment >= 0.62 && aSim.jaccard >= 0.38)
-        || aSim.jaccard >= 0.50;
+        mathCandAns === mathItemAns
+        || (comparableLen && minAnsLen >= 4 && (mathCandAns.includes(mathItemAns) || mathItemAns.includes(mathCandAns)))
+        || (comparableLen && minAnsLen >= 4 && aSim.containment >= 0.64 && aSim.jaccard >= 0.40)
+        || (minAnsLen >= 4 && aSim.jaccard >= 0.54);
 
-      if (sameAnswer && (qSim.jaccard >= 0.42 || (qSim.containment >= 0.64 && qSim.jaccard >= 0.32))) {
+      if (sameAnswer && sameConcreteProblem) {
+        return true;
+      }
+
+      const minStemJaccard = minAnsLen <= 2 ? 0.54 : 0.44;
+      if (sameAnswer && (qSim.jaccard >= minStemJaccard || (minAnsLen >= 3 && qSim.containment >= 0.68 && qSim.jaccard >= 0.36))) {
         return true;
       }
     }
 
     // 3. Combined stem + answer high overlap (guarding against same fact lightly rephrased)
     const comboSim = similarityScores(candCombo, `${item.question} ${itemAns}`, ignored);
-    return comboSim.jaccard >= 0.62 && qSim.jaccard >= 0.42;
+    return comboSim.jaccard >= 0.64 && qSim.jaccard >= 0.44;
   });
 }
 
@@ -1750,15 +1906,17 @@ function modelQuiz(
   const question = readString(value.question);
   const explanation = readString(value.explanation);
   const rawType = readString(value.type);
-  const type: QuizQuestion['type'] = rawType === 'boolean' ? 'boolean' : 'single';
   const rawOptions = Array.isArray(value.options) ? value.options.map(readString) : [];
   if (!concept || !question || !explanation
-    || rawOptions.length < 2 || rawOptions.length > 6 || (type === 'boolean' && rawOptions.length !== 2)
+    || rawOptions.length < 2 || rawOptions.length > 6
     || !rawOptions.every((option): option is string => option !== undefined)) {
     return undefined;
   }
+  // If an LLM accidentally marks a 3-4 option question as "boolean", rescue it as "single" instead of dropping it
+  const type: QuizQuestion['type'] = rawType === 'boolean' && rawOptions.length === 2 ? 'boolean' : 'single';
   const options = rawOptions.map(stripOptionPrefix);
-  if (options.some((o) => !o) || new Set(options.map(normalize)).size !== options.length) {
+  // Use operator/bracket-preserving normalization so distinct math options (e.g. "+1" vs "-1", "f'(x)>0" vs "f'(x)<0", "[a,b]" vs "(a,b)") are NEVER rejected as duplicates!
+  if (options.some((o) => !o) || new Set(options.map(normalizeMathPreservingOption)).size !== options.length) {
     return undefined;
   }
   const correctIndex = resolveQuizCorrectIndex({
@@ -1798,6 +1956,12 @@ function modelFlashcard(value: unknown, concepts: ConceptNode[], fallbackIndex =
   });
 }
 
+function rotateArray<T>(items: readonly T[], shift: number): T[] {
+  if (items.length <= 1) return [...items];
+  const offset = ((shift % items.length) + items.length) % items.length;
+  return offset === 0 ? [...items] : [...items.slice(offset), ...items.slice(0, offset)];
+}
+
 function buildDetailedCourseMaterial(
   course: Course,
   targetConcepts: ConceptNode[],
@@ -1807,25 +1971,69 @@ function buildDetailedCourseMaterial(
   const parts: string[] = [];
   let used = 0;
 
-  // 1. Include full detailed blocks from sections matching the target concepts
+  // 1. Include detailed blocks from sections matching target concepts, rotating block order across rounds
   const targetSectionIds = new Set(targetConcepts.map((c) => c.sectionId));
-  const prioritizedSections = [
-    ...course.sections.filter((s) => targetSectionIds.has(s.id)),
-    ...course.sections.filter((s) => !targetSectionIds.has(s.id)),
-  ];
-  const sectionBudget = Math.floor(maxChars * (course.rawSourceText ? 0.42 : 0.95));
+  const matchingSections = rotateArray(
+    course.sections.filter((s) => targetSectionIds.has(s.id)),
+    rotationSeed,
+  );
+  const otherSections = rotateArray(
+    course.sections.filter((s) => !targetSectionIds.has(s.id)),
+    rotationSeed,
+  );
+  const prioritizedSections = [...matchingSections, ...otherSections];
+  const sectionBudget = Math.floor(maxChars * (course.rawSourceText ? 0.38 : 0.65));
   for (const sec of prioritizedSections) {
     if (used >= sectionBudget) break;
-    const blockText = sec.blocks
+    const rotatedBlocks = rotateArray(sec.blocks, rotationSeed);
+    const blockText = rotatedBlocks
       .map((b) => `${b.title ? `【${b.title}】` : ''}${b.content}`)
       .join('\n');
-    const chunk = `《${sec.title}》\n${excerpt(blockText, Math.min(1_500, sectionBudget - used))}`;
+    const chunk = `《${sec.title}》\n${excerpt(blockText, Math.min(1_200, sectionBudget - used))}`;
     parts.push(chunk);
     used += chunk.length;
   }
 
-  // 2. For imported files, sample detailed slide chunks from rawSourceText and rotate across rounds
-  if (course.rawSourceText && used < maxChars - 400) {
+  // 2. Append rotated prerequisite, formula breakdown & examTrap details so courses without rawSourceText
+  // still yield rich fresh angles even after 30+ generated questions
+  if (used < maxChars - 300) {
+    const conceptBudget = Math.floor((maxChars - used) * (course.rawSourceText ? 0.35 : 0.95));
+    const detailLines: string[] = [];
+    let detailUsed = 0;
+    for (const c of rotateArray(targetConcepts, rotationSeed)) {
+      if (detailUsed >= conceptBudget) break;
+      const prereqs = rotateArray(flattenPrerequisites(c.prerequisites), rotationSeed);
+      const prereqSnippet = prereqs
+        .slice(0, 3)
+        .map((p) => `${p.title}：${excerpt(p.explanation, 90)}`)
+        .join('；');
+      const formulaNote = c.formula ? `公式：${c.formula}` : '';
+      const breakdownNote = c.formulaBreakdown?.length
+        ? `符号：${c.formulaBreakdown.slice(0, 4).map((b) => `${b.symbol}=${b.meaning}`).join('；')}`
+        : '';
+      const line = [
+        `【${c.title}】`,
+        formulaNote,
+        breakdownNote,
+        c.examTrap ? `高频坑：${excerpt(c.examTrap, 90)}` : '',
+        prereqSnippet ? `前置细节：${prereqSnippet}` : '',
+      ]
+        .filter(Boolean)
+        .join('｜');
+      if (!line) continue;
+      const clipped = excerpt(line, Math.min(360, conceptBudget - detailUsed));
+      detailLines.push(clipped);
+      detailUsed += clipped.length + 1;
+    }
+    if (detailLines.length > 0) {
+      const chunk = `【考点公式、前置与易错细节】\n${detailLines.join('\n')}`;
+      parts.push(chunk);
+      used += chunk.length;
+    }
+  }
+
+  // 3. For imported files, sample detailed slide chunks from rawSourceText and rotate across rounds
+  if (course.rawSourceText && used < maxChars - 350) {
     const remaining = maxChars - used;
     const fullDigest = prepareCourseDigestForAI(course.rawSourceText, 12_000);
     const blocks = fullDigest.split(/\n\s*\n/u).map((b) => b.trim()).filter((b) => b.length >= 20);
@@ -1862,6 +2070,40 @@ function buildDetailedCourseMaterial(
   }
 
   return parts.join('\n\n');
+}
+
+function buildExistingQuizDigest(
+  dedupPool: readonly QuizQuestion[],
+  batchConcepts: readonly ConceptNode[],
+  maxItems = 38,
+  maxChars = 1_850,
+): string {
+  const realReversed = dedupPool
+    .filter((q) => !isOfflineBoilerplateQuiz(q))
+    .slice()
+    .reverse(); // Newest first (newly appended questions & earlier batches in this click come FIRST!)
+  if (realReversed.length === 0) return '暂无';
+
+  const batchConceptIds = new Set(batchConcepts.map((c) => c.id));
+  const sameConcept = realReversed.filter((q) => batchConceptIds.has(q.conceptId));
+  const otherConcept = realReversed.filter((q) => !batchConceptIds.has(q.conceptId));
+
+  // Prioritize newest questions on the target concepts first, then fill with newest across the course
+  const selected: QuizQuestion[] = [
+    ...sameConcept.slice(0, Math.min(28, maxItems)),
+    ...otherConcept.slice(0, Math.max(0, maxItems - Math.min(28, sameConcept.length))),
+  ].slice(0, maxItems);
+
+  const lines: string[] = [];
+  let used = 0;
+  for (let i = 0; i < selected.length; i++) {
+    const q = selected[i];
+    const line = `${i + 1}.${excerpt(q.question, 38)}〔${excerpt(q.options[q.correctIndex] ?? '', 14)}〕`;
+    if (used + line.length + 1 > maxChars) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.length > 0 ? lines.join('\n') : '暂无';
 }
 
 function extractArrayFromPayload(payload: unknown, keys: string[]): unknown[] {
@@ -1955,9 +2197,12 @@ const QUIZ_JSON = '每道题 JSON 字段：conceptIndex（考点序号，从0起
 const FLASHCARD_JSON = '每张卡必须包含 conceptIndex（从 0 开始）、tag（2-4字标签）、front、back，可选 mnemonic 和 pitfall。';
 
 const QUIZ_ANGLE_SETS = [
-  '核心定义与定理适用条件、公式定量计算与直接应用、易混概念辨析',
-  '典型边界条件与反例判断、关键推导/流程步骤、两种方法或工作模式的对比选型',
-  '具体参数/规格与底层机制、综合场景实战应用、期末高频易错陷阱排雷',
+  '核心定义、定理适用前提条件与典型反例辨析',
+  '全新具体数值/函数/矩阵/物理参数的定量计算与直接求解',
+  '关键推导步骤、解法排错（找出错误一步）与中间结论判断',
+  '边界条件、退化情形及两种易混方法/公式的对比选型',
+  '底层前置基础原理、具体参数规格与因果方向逻辑判断',
+  '跨讲综合应用、期末压轴变形问法与高频扣分陷阱排雷',
 ];
 
 /**
@@ -1996,7 +2241,7 @@ function extractCompletedArrayObjects(accumulatedText: string): unknown[] {
         escaped = false;
       } else if (ch === '\\') {
         escaped = true;
-      } else if (ch === '"') {
+      } else if (ch === '"' && isLikelyClosingJsonQuote(cleaned, i)) {
         inString = false;
       }
       continue;
@@ -2037,34 +2282,36 @@ function extractCompletedArrayObjects(accumulatedText: string): unknown[] {
 export async function generateMoreQuizzes(params: {
   course: Course;
   focusConceptId?: string;
+  preferConceptIds?: string[];
   count?: number;
   config: AIConfig;
   onQuestionReady?: (question: QuizQuestion, progress: { generated: number; target: number }) => void;
-  onStatus?: (info: { usedOnlineAI: boolean; error?: string }) => void;
+  onStatus?: (info: { usedOnlineAI: boolean; error?: string; note?: string }) => void;
 }): Promise<QuizQuestion[]> {
-  const { course, focusConceptId, count = 5, config, onQuestionReady, onStatus } = params;
+  const { course, focusConceptId, preferConceptIds, count = 5, config, onQuestionReady, onStatus } = params;
   if (!Number.isFinite(count) || count < 1) return [];
   const targetCount = Math.min(Math.max(Math.floor(count), 5), 10);
-  const concepts = rankConcepts(course, focusConceptId, course.quizzes);
-  if (!concepts.length) return [];
+  const initialConcepts = rankConcepts(course, focusConceptId, course.quizzes, preferConceptIds, 0);
+  if (!initialConcepts.length) return [];
 
   if (isOnlineAIReady(config)) {
     const collected: QuizQuestion[] = [];
     const rejectedCandidates: QuizQuestion[] = [];
     const dedupPool: QuizQuestion[] = [...course.quizzes];
-    const commonTokens = collectCommonCourseTokens(course.quizzes, course.title);
     const baseRound = Math.floor(course.quizzes.length / targetCount);
     const normalizedBaseUrl = config.baseUrl.trim();
     const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(normalizedBaseUrl);
+    const isLargePool = course.quizzes.length >= 12 || Boolean(focusConceptId);
 
     const systemPrompt =
-      '你是高校期末命题教授。严格只输出单个合法 JSON 对象 {"quizzes":[...]}（无额外说明，LaTeX反斜杠双写或规范转义）。题目精炼准确、紧扣课件细节、严禁重复已出题干。';
+      '你是高校期末命题教授。严格只输出单个合法 JSON 对象 {"quizzes":[...]}（无额外说明，LaTeX反斜杠双写，字符串内不要用未转义英文双引号，可用中文「」）。题目精炼准确、紧扣课件细节、严禁重复已出题干。';
 
     let lastError: string | undefined;
     let totalRawReceived = 0;
 
     const tryAcceptQuiz = (candidate: QuizQuestion | undefined, relaxed = false): boolean => {
       if (!candidate || collected.length >= targetCount) return false;
+      const commonTokens = collectCommonCourseTokens(dedupPool, course.title);
       if (isDuplicateQuiz(candidate, dedupPool, commonTokens, relaxed)) {
         if (!relaxed) rejectedCandidates.push(candidate);
         return false;
@@ -2079,6 +2326,18 @@ export async function generateMoreQuizzes(params: {
       return true;
     };
 
+    const pickBatchConcepts = (rotationOffset: number, limit = 4, allowFallbackToAll = false): ConceptNode[] => {
+      const ranked = rankConcepts(course, focusConceptId, dedupPool, preferConceptIds, rotationOffset);
+      if (!focusConceptId && !allowFallbackToAll && preferConceptIds && preferConceptIds.length > 0) {
+        const prefSet = new Set(preferConceptIds);
+        const preferredOnly = ranked.filter((c) => prefSet.has(c.id));
+        if (preferredOnly.length > 0) {
+          return preferredOnly.slice(0, Math.min(limit, preferredOnly.length));
+        }
+      }
+      return ranked.slice(0, Math.min(limit, ranked.length));
+    };
+
     const runSingleBatch = async (opts: {
       askCount: number;
       batchConcepts: ConceptNode[];
@@ -2088,19 +2347,19 @@ export async function generateMoreQuizzes(params: {
       if (collected.length >= targetCount) return;
       const angleFocus = QUIZ_ANGLE_SETS[opts.roundIdx % QUIZ_ANGLE_SETS.length];
       const detailedMaterial = buildDetailedCourseMaterial(course, opts.batchConcepts, opts.roundIdx, 2_800);
-      const recentExisting = dedupPool
-        .filter((q) => !isOfflineBoilerplateQuiz(q))
-        .slice(0, 22)
-        .map((q, idx) => `${idx + 1}.${excerpt(q.question, 42)}〔${excerpt(q.options[q.correctIndex] ?? '', 16)}〕`)
-        .join('\n');
+      const recentExisting = buildExistingQuizDigest(dedupPool, opts.batchConcepts, 38, 1_850);
+      const highPoolGuidance =
+        dedupPool.length >= 12
+          ? `\n5. 当前题库已有 ${dedupPool.length} 道题，请务必构造全新的数值算例（换具体函数、区间、矩阵元素、边界参数）、解法排错题或反例题，避免复用已有题干句式！`
+          : '';
 
-      const userPrompt = `基于《${course.title}》课件，新出 ${opts.askCount} 道不重复的期末自测题（请精炼作答，确保高准确度与生成速度）。
+      const userPrompt = `基于《${course.title}》课件，新出 ${opts.askCount} 道互不重复且不与已有题库重复的期末自测题（请精炼作答，确保高准确度与生成速度）。
 命题侧重：${angleFocus}。
 要求：
 1. 紧扣下方课件的具体公式、条件、参数、机制或对比细节，禁止泛泛而谈。
-2. 事实零错误：先写 brief sourceFact 核对原课件事实与方向/条件，严禁把符号正负、增减方向、定理条件或判断正误搞反；每批最多 1 道判断题。
-3. 严禁与【已有题库】重复或同义改写。
-4. 只输出 JSON 对象 {"quizzes":[...]}，${QUIZ_JSON}
+2. 事实零错误且解析与标答严格一致：先写 brief sourceFact 核对原课件事实与方向/条件，再写 explanation 完整推导，最后锁定唯一 correctOption 和 answerLetter；三者必须完全一致，严禁编造与课件或答案自相矛盾的解析和易错提醒；每批最多 1 道判断题。
+3. 严禁与【已有题库（含最新已出题）】重复或同义改写；可以换具体函数/数值出新的计算题或应用题。
+4. 只输出 JSON 对象 {"quizzes":[...]}，${QUIZ_JSON}${highPoolGuidance}
 
 【考点列表（conceptIndex 对应）】
 ${opts.batchConcepts.map((c, idx) => `${idx}. ${c.title}：${excerpt(c.summary, 68)}`).join('\n')}
@@ -2108,19 +2367,27 @@ ${opts.batchConcepts.map((c, idx) => `${idx}. ${c.title}：${excerpt(c.summary, 
 【课件核心资料】
 ${detailedMaterial}
 
-【已有题库（禁止重复）】
-${excerpt(recentExisting || '暂无', 1_300)}`;
+【已有题库（最新优先，严禁重复）】
+${recentExisting}`;
 
       const messages: CompletionMessage[] = [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ];
-      const maxTokens = Math.min(3_200, Math.max(1_300, opts.askCount * 420));
+      // Give ample output token headroom so 5-7 LaTeX questions never truncate mid-JSON
+      const maxTokens = Math.min(3_800, Math.max(2_200, opts.askCount * 620));
       const streamAbort = new AbortController();
       let streamedRawSeen = 0;
+      let lastAccumulatedLen = 0;
       let batchAccepted = 0;
 
       const processStreamText = (accumulated: string) => {
+        // If failover restarted streaming from a backup model, reset stream cursor cleanly
+        if (accumulated.length < lastAccumulatedLen) {
+          streamedRawSeen = 0;
+        }
+        lastAccumulatedLen = accumulated.length;
+
         const objects = extractCompletedArrayObjects(accumulated);
         if (objects.length <= streamedRawSeen) return;
         for (let idx = streamedRawSeen; idx < objects.length; idx++) {
@@ -2135,6 +2402,22 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
           }
         }
         streamedRawSeen = objects.length;
+      };
+
+      const consumeFinalContent = (content: string) => {
+        const parsed = extractModelJson(content);
+        let rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
+        if (rawItems.length === 0) {
+          rawItems = extractCompletedArrayObjects(content);
+        }
+        if (rawItems.length > streamedRawSeen) {
+          totalRawReceived += rawItems.length - streamedRawSeen;
+        }
+        const batchOneBased = detectOneBasedQuizBatch(rawItems);
+        for (let idx = 0; idx < rawItems.length && collected.length < targetCount; idx++) {
+          const q = modelQuiz(rawItems[idx], opts.batchConcepts, idx, batchOneBased);
+          if (tryAcceptQuiz(q)) batchAccepted++;
+        }
       };
 
       try {
@@ -2154,16 +2437,7 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
         );
         // Final sweep on full payload (catches 1-based index batches or trailing object)
         if (collected.length < targetCount) {
-          const parsed = extractModelJson(content);
-          const rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
-          if (rawItems.length > streamedRawSeen) {
-            totalRawReceived += rawItems.length - streamedRawSeen;
-          }
-          const batchOneBased = detectOneBasedQuizBatch(rawItems);
-          for (let idx = 0; idx < rawItems.length && collected.length < targetCount; idx++) {
-            const q = modelQuiz(rawItems[idx], opts.batchConcepts, idx, batchOneBased);
-            if (tryAcceptQuiz(q)) batchAccepted++;
-          }
+          consumeFinalContent(content);
         }
       } catch (err) {
         if ((err as { isExternalAbort?: boolean })?.isExternalAbort) {
@@ -2181,13 +2455,7 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
               temperature: opts.temperature,
               disableThinking: true,
             });
-            const parsed = extractModelJson(content);
-            const rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
-            totalRawReceived += rawItems.length;
-            const batchOneBased = detectOneBasedQuizBatch(rawItems);
-            for (let idx = 0; idx < rawItems.length && collected.length < targetCount; idx++) {
-              tryAcceptQuiz(modelQuiz(rawItems[idx], opts.batchConcepts, idx, batchOneBased));
-            }
+            consumeFinalContent(content);
             return;
           } catch (fallbackErr) {
             lastError = fallbackErr instanceof Error ? fallbackErr.message : msg;
@@ -2199,53 +2467,60 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
     };
 
     // Fast path:
-    // - Non-Zhipu endpoints handle 2 concurrent streams smoothly -> split 3 + 2 in parallel (~2x faster!)
-    // - Zhipu free pool enforces strict concurrency -> 1 streamlined streamed call with fast stall-failover
+    // - Non-Zhipu endpoints handle 2 concurrent streams smoothly -> split with dedup buffer (~2x faster!)
+    // - Zhipu free pool enforces strict concurrency -> 1 streamlined streamed call with 1-2 extra buffer items
+    //   (streamAbort stops early the instant targetCount unique questions are accepted!)
     if (!isZhipu && targetCount >= 4) {
-      const firstHalf = Math.ceil(targetCount / 2); // e.g. 3
-      const secondHalf = targetCount - firstHalf;   // e.g. 2
-      const halfConceptsA = concepts.slice(0, Math.min(3, concepts.length));
-      const rotated = concepts.length > 2 ? [...concepts.slice(2), ...concepts.slice(0, 2)] : concepts;
-      const halfConceptsB = rotated.slice(0, Math.min(3, rotated.length));
+      const firstHalf = Math.ceil(targetCount / 2) + (isLargePool ? 1 : 0); // 3 or 4
+      const secondHalf = targetCount - Math.ceil(targetCount / 2) + 1;     // 3
+      const halfConceptsA = pickBatchConcepts(0, 3);
+      const halfConceptsB = pickBatchConcepts(Math.min(2, Math.max(initialConcepts.length - 1, 0)), 3);
 
       await Promise.all([
         runSingleBatch({
           askCount: firstHalf,
           batchConcepts: halfConceptsA,
           roundIdx: baseRound,
-          temperature: 0.35,
+          temperature: 0.4,
         }),
         runSingleBatch({
-          askCount: secondHalf + 1,
+          askCount: secondHalf,
           batchConcepts: halfConceptsB,
           roundIdx: baseRound + 1,
-          temperature: 0.48,
+          temperature: 0.52,
         }),
       ]);
     } else {
-      const spare = course.quizzes.length >= 10 ? 1 : 0;
+      const spare = isLargePool ? 2 : 1;
       await runSingleBatch({
-        askCount: Math.min(targetCount + spare, 6),
-        batchConcepts: concepts.slice(0, Math.min(4, concepts.length)),
+        askCount: Math.min(targetCount + spare, 7),
+        batchConcepts: pickBatchConcepts(0, 4),
         roundIdx: baseRound,
-        temperature: 0.38,
+        temperature: isLargePool ? 0.48 : 0.4,
       });
     }
 
-    // At most 1 quick top-up call if dedup left us slightly short of targetCount
-    if (collected.length > 0 && collected.length < targetCount) {
+    // Smart top-up loop (up to 2 passes) so dedup filtering or partial stream truncation
+    // still reliably reaches the full 5/5 requested questions!
+    const isHardConfigError = (msg: string | undefined): boolean =>
+      Boolean(msg && /拒绝了访问|没有找到接口或模型|连接接口失败|API Key/u.test(msg));
+
+    for (let topUpAttempt = 0; topUpAttempt < 2 && collected.length < targetCount; topUpAttempt++) {
+      if (collected.length === 0 && totalRawReceived === 0 && isHardConfigError(lastError)) {
+        break;
+      }
       const remaining = targetCount - collected.length;
-      if (isZhipu) await sleep(350);
+      if (isZhipu) await sleep(750);
       await runSingleBatch({
-        askCount: Math.min(remaining + 1, 4),
-        batchConcepts: concepts.slice(0, Math.min(4, concepts.length)),
-        roundIdx: baseRound + 2,
-        temperature: 0.52,
+        askCount: Math.min(remaining + 2, 6),
+        batchConcepts: pickBatchConcepts(topUpAttempt + 1, 4, topUpAttempt >= 1),
+        roundIdx: baseRound + 2 + topUpAttempt * 2,
+        temperature: Math.min(0.72, 0.54 + topUpAttempt * 0.14),
       });
     }
 
-    // Safety net: if strict similarity filtered valid fresh questions on a narrow single-topic slide,
-    // recover non-exact-duplicate candidates so the user is never stuck with 0 questions.
+    // Safety net: if strict similarity filtered valid fresh questions on a narrow or heavily covered topic,
+    // recover non-exact-duplicate candidates so we fill as close to targetCount as cleanly possible.
     if (collected.length < targetCount && rejectedCandidates.length > 0) {
       for (const candidate of rejectedCandidates) {
         if (collected.length >= targetCount) break;
@@ -2254,7 +2529,13 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
     }
 
     if (collected.length > 0) {
-      onStatus?.({ usedOnlineAI: true });
+      const note =
+        collected.length < targetCount
+          ? lastError
+            ? `受接口限流或超时影响，本轮先保存了已生成的 ${collected.length} 道新题`
+            : `当前题库已有 ${dedupPool.length} 道且高度覆盖考点，已尽力去重补充 ${collected.length} 道新题`
+          : undefined;
+      onStatus?.({ usedOnlineAI: true, note });
       return collected;
     }
     onStatus?.({
@@ -2268,11 +2549,21 @@ ${excerpt(recentExisting || '暂无', 1_300)}`;
     return [];
   }
 
-  const offline = interleave(concepts.map((concept) => offlineQuizOptions(concept, course)));
+  const preferredOfflineSet = preferConceptIds && preferConceptIds.length > 0 ? new Set(preferConceptIds) : null;
+  const offline = preferredOfflineSet
+    ? [
+        ...interleave(initialConcepts.filter((c) => preferredOfflineSet.has(c.id)).map((c) => offlineQuizOptions(c, course))),
+        ...interleave(initialConcepts.filter((c) => !preferredOfflineSet.has(c.id)).map((c) => offlineQuizOptions(c, course))),
+      ]
+    : interleave(initialConcepts.map((concept) => offlineQuizOptions(concept, course)));
   const uniqueOff = uniqueQuizzes(offline, course.quizzes, targetCount, course.title);
   onStatus?.({
     usedOnlineAI: false,
     error: uniqueOff.length === 0 ? '离线题库已全部出完，接入在线 AI 可基于课件细节持续出新题！' : undefined,
+    note:
+      uniqueOff.length > 0 && uniqueOff.length < targetCount
+        ? `离线示例题库仅剩最后 ${uniqueOff.length} 道不重复题，配置在线 AI Key 可基于课件持续出新题`
+        : undefined,
   });
   return uniqueOff;
 }

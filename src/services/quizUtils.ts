@@ -33,7 +33,9 @@ export function normalizeAnswerText(text: string): string {
 }
 
 function optionAppearsInText(normOption: string, normText: string): boolean {
-  if (!normOption || normOption.length < 2) return false;
+  if (!normOption) return false;
+  const isSingleDigit = /^\d$/u.test(normOption);
+  if (normOption.length < 2 && !isSingleDigit) return false;
   const startsWithDigit = /^\d/u.test(normOption);
   const endsWithDigit = /\d$/u.test(normOption);
   let from = 0;
@@ -42,13 +44,15 @@ function optionAppearsInText(normOption: string, normText: string): boolean {
     if (idx < 0) return false;
     const prev = idx > 0 ? normText[idx - 1] : '';
     const next = idx + normOption.length < normText.length ? normText[idx + normOption.length] : '';
-    const leftOk = !startsWithDigit || !/[\d.]/u.test(prev);
+    const leftOk = !startsWithDigit || !/[\d.+-]/u.test(prev);
     const rightOk = !endsWithDigit || !/[\d.]/u.test(next);
     if (leftOk && rightOk) return true;
     from = idx + 1;
   }
   return false;
 }
+
+const NEGATION_CLAUSE_RE = /不(?:是|能|要|应|会|为|得|选)|并非|而非|而不是|误(?:记|写|选|以为|认)|错误|排除|干扰/u;
 
 export function inferOptionIndexFromExplanation(
   options: string[],
@@ -77,15 +81,38 @@ export function inferOptionIndexFromExplanation(
   const normOptions = options.map((opt) => normalizeAnswerText(stripOptionPrefix(opt)));
   if (normOptions.some((o) => !o)) return undefined;
 
-  // 2. Check conclusion clause first (after "所以/因此/故/等于/=" or the final sentence)
+  // 2. Check conclusion clause first (after "所以/因此/故/综上/答案是/=/≈")
   const conclusionSplit = explanation.split(/(?:所以|因此|故|综上|答案(?:为|是)|即(?:为)?|=|≈)/u);
-  const tailClause = conclusionSplit.length > 1 ? conclusionSplit[conclusionSplit.length - 1] : explanation;
-  const normTail = normalizeAnswerText(tailClause);
-  if (normTail.length >= 2) {
-    const tailMatches = normOptions
-      .map((opt, idx) => ({ idx, hit: optionAppearsInText(opt, normTail) }))
-      .filter((m) => m.hit);
-    if (tailMatches.length === 1) return tailMatches[0].idx;
+  if (conclusionSplit.length > 1) {
+    const tailClause = conclusionSplit[conclusionSplit.length - 1];
+    if (!NEGATION_CLAUSE_RE.test(tailClause)) {
+      const normTail = normalizeAnswerText(tailClause);
+      if (normTail.length >= 2) {
+        const tailMatches = normOptions
+          .map((opt, idx) => ({ idx, hit: optionAppearsInText(opt, normTail) }))
+          .filter((m) => m.hit);
+        if (tailMatches.length === 1) return tailMatches[0].idx;
+      }
+    }
+  }
+
+  // 2b. Check affirmative final clause (after last comma/semicolon/period) to catch self-contradictions
+  // like "溢出后THx自动重装初值255，TLx从0开始计数" where final clause asserts 0 while marked answer is 255
+  const sentenceClauses = explanation
+    .split(/[，,。；;！？!?]+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentenceClauses.length >= 2) {
+    const finalClause = sentenceClauses[sentenceClauses.length - 1];
+    if (!NEGATION_CLAUSE_RE.test(finalClause)) {
+      const normFinal = normalizeAnswerText(finalClause);
+      if (normFinal.length >= 2) {
+        const finalMatches = normOptions
+          .map((opt, idx) => ({ idx, hit: optionAppearsInText(opt, normFinal) }))
+          .filter((m) => m.hit);
+        if (finalMatches.length === 1) return finalMatches[0].idx;
+      }
+    }
   }
 
   // 3. Check full explanation if uniquely matched
@@ -119,6 +146,17 @@ function parseLetterIndex(raw: string | undefined, optionCount: number, type: 's
   return undefined;
 }
 
+export function normalizeMathPreservingOption(text: string): string {
+  return stripOptionPrefix(text)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/^\$\$?|\$\$?$/gu, '')
+    .replace(/[μµ]/gu, 'u')
+    .replace(/[−–—]/gu, '-')
+    .replace(/\s+/gu, '')
+    .replace(/[。，,；;！？!?.]+$/u, '');
+}
+
 export function resolveQuizCorrectIndex(params: {
   options: string[];
   explanation: string;
@@ -129,38 +167,76 @@ export function resolveQuizCorrectIndex(params: {
   batchOneBased?: boolean;
 }): number | undefined {
   const { options, explanation, type, correctOption, answerLetter, rawCorrectIndex, batchOneBased } = params;
+  const mathOptions = options.map((opt) => normalizeMathPreservingOption(opt));
   const normOptions = options.map((opt) => normalizeAnswerText(opt));
 
+  const letterIdx = parseLetterIndex(answerLetter, options.length, type);
+  const inferredIdx = inferOptionIndexFromExplanation(options, explanation, type);
+
   // 1. Exact option text match (strongest, immune to 0-based vs 1-based bugs!)
+  // Check operator/bracket-preserving match FIRST so $(a,b)$ never collides with $[a,b]$, nor $+1$ with $-1$.
+  let optionIdx: number | undefined;
   if (correctOption?.trim()) {
-    const cleanTarget = normalizeAnswerText(stripOptionPrefix(correctOption));
-    const exactIdx = normOptions.findIndex((opt) => opt === cleanTarget);
-    if (exactIdx >= 0) return exactIdx;
+    const cleanMathTarget = normalizeMathPreservingOption(correctOption);
+    if (cleanMathTarget) {
+      const mathExactMatches = mathOptions
+        .map((opt, idx) => ({ idx, hit: opt === cleanMathTarget }))
+        .filter((m) => m.hit);
+      if (mathExactMatches.length === 1) optionIdx = mathExactMatches[0].idx;
+    }
+
+    if (optionIdx === undefined) {
+      const cleanTarget = normalizeAnswerText(stripOptionPrefix(correctOption));
+      const exactMatches = normOptions
+        .map((opt, idx) => ({ idx, hit: opt === cleanTarget }))
+        .filter((m) => m.hit);
+      if (exactMatches.length === 1) optionIdx = exactMatches[0].idx;
+    }
 
     // Also tolerate LLM putting "A" or "正确" inside correctOption
-    const fromOptionLetter = parseLetterIndex(correctOption, options.length, type);
-    if (fromOptionLetter !== undefined) return fromOptionLetter;
+    if (optionIdx === undefined) {
+      optionIdx = parseLetterIndex(correctOption, options.length, type);
+    }
 
     // Unique substring match when LLM copies option text with minor suffix/prefix
-    if (cleanTarget.length >= 3) {
-      const partialMatches = normOptions
-        .map((opt, idx) => ({ idx, hit: opt.includes(cleanTarget) || cleanTarget.includes(opt) }))
-        .filter((m) => m.hit);
-      if (partialMatches.length === 1) return partialMatches[0].idx;
+    if (optionIdx === undefined) {
+      const cleanTarget = normalizeAnswerText(stripOptionPrefix(correctOption));
+      if (cleanTarget.length >= 3) {
+        const partialMatches = normOptions
+          .map((opt, idx) => ({ idx, hit: opt.includes(cleanTarget) || cleanTarget.includes(opt) }))
+          .filter((m) => m.hit);
+        if (partialMatches.length === 1) optionIdx = partialMatches[0].idx;
+      }
     }
   }
 
+  if (optionIdx !== undefined) {
+    // Three-way consistency guard: reject blatantly self-contradictory AI questions rather than letting bad keys into the deck
+    if (letterIdx !== undefined && letterIdx !== optionIdx) {
+      if (inferredIdx === optionIdx) return optionIdx;
+      if (inferredIdx === letterIdx) return letterIdx;
+      return undefined;
+    }
+    if (inferredIdx !== undefined && inferredIdx !== optionIdx) {
+      // Explanation explicitly concludes a different option (e.g., marked C=255 while explanation concludes "TLx从0开始计数")
+      const explicitWrongLetter = explanation.match(/(?:正确)?答案(?:为|是|选)\s*[：:]?\s*([A-F])(?![A-Za-z0-9])|(?:故|因此|所以|应)选\s*([A-F])(?![A-Za-z0-9])/iu);
+      const clauses = explanation.split(/[，,。；;！？!?]+/u).map((s) => s.trim()).filter(Boolean);
+      const finalClause = clauses[clauses.length - 1] ?? explanation;
+      if (explicitWrongLetter || !optionMentionedInExplanation(options[optionIdx], finalClause)) {
+        return undefined;
+      }
+    }
+    return optionIdx;
+  }
+
   // 2. Explicit answerLetter ("A".."D" or "正确"/"错误")
-  const letterIdx = parseLetterIndex(answerLetter, options.length, type);
-  const inferredIdx = inferOptionIndexFromExplanation(options, explanation, type);
   if (letterIdx !== undefined) {
-    // Double-check against explanation only if explanation blatantly contradicts letterIdx
     if (
       inferredIdx !== undefined
       && inferredIdx !== letterIdx
       && !optionMentionedInExplanation(options[letterIdx], explanation)
     ) {
-      return inferredIdx;
+      return undefined;
     }
     return letterIdx;
   }

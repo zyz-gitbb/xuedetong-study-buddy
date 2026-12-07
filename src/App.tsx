@@ -846,7 +846,8 @@ export default function App() {
   };
 
   const handleGenerateMoreQuizzes = async (
-    focusConceptId?: string
+    focusConceptId?: string,
+    preferConceptIds?: string[]
   ): Promise<void> => {
     if (!activeCourse) return;
     const targetCourse = activeCourse;
@@ -869,7 +870,7 @@ export default function App() {
     const streamedIdSet = new Set<string>();
     let firstNewQuizId: string | null = null;
     let jumpedToFirst = false;
-    let statusInfo: { usedOnlineAI: boolean; error?: string } | undefined;
+    let statusInfo: { usedOnlineAI: boolean; error?: string; note?: string } | undefined;
 
     const commitQuizBatchItem = (question: QuizQuestion, generatedCount: number, target: number) => {
       if (!streamedIdSet.has(question.id)) {
@@ -924,6 +925,7 @@ export default function App() {
       const newQuizzes = await generateMoreQuizzes({
         course: targetCourse,
         focusConceptId,
+        preferConceptIds,
         count: targetCount,
         config: aiConfig,
         onQuestionReady: (question, progress) => {
@@ -980,11 +982,15 @@ export default function App() {
         const startNum = baseQuizCount + 1;
         const endNum = baseQuizCount + newQuizzes.length;
         const rangeLabel = endNum > startNum ? `第 ${startNum}–${endNum} 题` : `第 ${startNum} 题`;
-        pushToast(
-          statusInfo?.usedOnlineAI
-            ? `✨ 已在末尾追加 ${rangeLabel}（共 ${newQuizzes.length} 道不重复新题）🎯`
-            : `已在末尾补充 ${rangeLabel} 🎯`
-        );
+        if (statusInfo?.note) {
+          pushToast(`已在末尾追加 ${rangeLabel}（${statusInfo.note}）`, 'info');
+        } else {
+          pushToast(
+            statusInfo?.usedOnlineAI
+              ? `✨ 已在末尾追加 ${rangeLabel}（共 ${newQuizzes.length} 道不重复新题）🎯`
+              : `已在末尾补充 ${rangeLabel} 🎯`
+          );
+        }
       } else if (statusInfo?.error) {
         pushToast(statusInfo.error, 'warning');
       }

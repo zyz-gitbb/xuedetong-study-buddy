@@ -45,7 +45,7 @@ interface QuizPanelProps {
   onResetAllQuizzes: () => void;
   onJumpToPrereq: (conceptId: string, sectionId: string) => void;
   onSaveMistakeAsCard: (question: QuizQuestion, isCorrect: boolean) => void;
-  onGenerateMoreQuizzes: (focusConceptId?: string) => Promise<void>;
+  onGenerateMoreQuizzes: (focusConceptId?: string, preferConceptIds?: string[]) => Promise<void>;
   onExplainQuestion: (question: QuizQuestion, selectedIndex: number | undefined) => Promise<void>;
   onVerifyAndFixQuestion: (question: QuizQuestion) => Promise<void>;
   onDeleteQuestion: (questionId: string) => void;
@@ -204,7 +204,15 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
     if (finishedRound) {
       setFinishedRound(false);
     }
-    await onGenerateMoreQuizzes(focusConceptId || undefined);
+    // Wrong-only filter hides newly created unanswered questions; switch to "all" so all 5 new questions appear immediately.
+    if (filter === 'wrong') {
+      setFilter('all');
+    }
+    const preferWeakIds =
+      filter === 'weak' && !focusConceptId && weakConceptIds.size > 0 && weakConceptIds.size < course.concepts.length
+        ? Array.from(weakConceptIds)
+        : undefined;
+    await onGenerateMoreQuizzes(focusConceptId || undefined, preferWeakIds);
   };
 
   const handleResetAll = () => {
@@ -475,20 +483,20 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                     </button>
                   );
                 })}
-                {filter === 'all' && latestNewBatch && (
+                {latestNewBatch && filteredQuestions.some((q) => newBatchIdSet.has(q.id)) && (
                   <button
                     type="button"
                     onClick={() => {
-                      const firstId = latestNewBatch.ids[0];
-                      const targetIdx = filteredQuestions.findIndex((q) => q.id === firstId);
+                      const targetIdx = filteredQuestions.findIndex((q) => newBatchIdSet.has(q.id));
                       if (targetIdx >= 0) goToIndex(targetIdx);
                     }}
                     className="ml-1 inline-flex items-center gap-1 rounded-full bg-sky-100/90 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700 tabular-nums transition hover:bg-sky-200/80"
                   >
                     <Sparkles className="h-2.5 w-2.5" />
                     <span>
-                      新题 {latestNewBatch.startNum}
-                      {latestNewBatch.endNum > latestNewBatch.startNum ? `–${latestNewBatch.endNum}` : ''}
+                      {filter === 'all'
+                        ? `新题 ${latestNewBatch.startNum}${latestNewBatch.endNum > latestNewBatch.startNum ? `–${latestNewBatch.endNum}` : ''}`
+                        : `新题 ${filteredQuestions.filter((q) => newBatchIdSet.has(q.id)).length} 道`}
                     </span>
                   </button>
                 )}
