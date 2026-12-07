@@ -242,7 +242,7 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
         <div className="space-y-5">
           {/* Card Counter + Arrows */}
           <div className="flex items-center justify-between px-2">
-            <span className="text-xs font-extrabold text-slate-500">
+            <span className="text-xs font-extrabold text-slate-600 tabular-nums">
               {safeIndex + 1} / {filteredCards.length}
               {activeCard.intervalDays > 0 && (
                 <span className="ml-2 font-semibold text-teal-600">
@@ -271,70 +271,89 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
             </div>
           </div>
 
-          {/* 3D Perspective Card */}
-          <div
-            onClick={() => setFlipped((prev) => !prev)}
-            role="button"
-            tabIndex={0}
-            className="card-perspective cursor-pointer select-none"
-          >
-            <div className={`card-inner-3d relative min-h-[340px] w-full ${flipped ? 'is-flipped' : ''}`}>
-              {/* Front */}
-              <div className="card-face absolute inset-0 flex flex-col justify-between rounded-[32px] border border-white bg-white/95 p-7 shadow-xl shadow-sky-900/5 sm:p-9">
-                <div className="flex items-center justify-between">
-                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${palette.pillBg} ${palette.pillText}`}>
-                    {activeCard.tag}
-                  </span>
-                  <span className="text-xs font-semibold text-slate-400">
-                    {activeCard.status === 'mastered' ? '✓ 已掌握' : '待记忆'}
-                  </span>
-                </div>
-
-                <div className="my-auto py-6 text-center text-xl font-extrabold leading-relaxed text-slate-900 sm:text-2xl">
-                  <MathText text={activeCard.front} />
-                </div>
-
-                <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-sky-600">
-                  <RotateCw className="h-3.5 w-3.5" />
-                  <span>点击卡片或按空格 Space 翻看答案</span>
-                </div>
-              </div>
-
-              {/* Back */}
-              <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between overflow-y-auto rounded-[32px] border border-emerald-200/80 bg-gradient-to-br from-white via-emerald-50/35 to-sky-50/40 p-7 shadow-xl shadow-emerald-900/5 sm:p-9">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-extrabold text-emerald-700">答案与口诀</span>
-                  <span className="text-xs text-slate-400">再次点击翻回</span>
-                </div>
-
-                <div className="my-auto space-y-4 py-4">
-                  <div className="text-base leading-relaxed text-slate-800">
-                    <MathText text={activeCard.back} />
+          {/* 3D Perspective Card with Subtle Stacked Deck Depth */}
+          <div className="relative pb-3">
+            {filteredCards.length > 2 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-5 bottom-0 left-5 h-6 rounded-[28px] border border-slate-200/70 bg-slate-100/70"
+              />
+            )}
+            {filteredCards.length > 1 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-2.5 bottom-1.5 left-2.5 h-6 rounded-[30px] border border-slate-200/80 bg-white/90"
+              />
+            )}
+            <div
+              onClick={() => setFlipped((prev) => !prev)}
+              role="button"
+              tabIndex={0}
+              className="card-perspective relative cursor-pointer select-none"
+            >
+              <div className={`card-inner-3d relative min-h-[340px] w-full ${flipped ? 'is-flipped' : ''}`}>
+                {/* Front */}
+                <div className="card-face absolute inset-0 flex flex-col justify-between rounded-[32px] border border-white bg-white/95 p-7 shadow-xl shadow-sky-900/5 sm:p-9">
+                  <div className="flex items-center justify-between">
+                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${palette.pillBg} ${palette.pillText}`}>
+                      {activeCard.tag}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-500">
+                      {activeCard.status === 'mastered' ? '✓ 已掌握' : '待记忆'}
+                    </span>
                   </div>
 
-                  {activeCard.mnemonic && (
-                    <div className="flex items-start gap-2 border-l-2 border-amber-400 pl-3 text-xs text-amber-950">
-                      <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                      <div>
-                        <strong className="mr-1">口诀：</strong>
-                        <MathText text={activeCard.mnemonic} className="inline" />
-                      </div>
-                    </div>
-                  )}
+                  <div className="my-auto py-6 text-center text-xl font-extrabold leading-relaxed text-slate-900 sm:text-2xl">
+                    <MathText text={activeCard.front} />
+                  </div>
 
-                  {activeCard.pitfall && (
-                    <div className="flex items-start gap-2 border-l-2 border-rose-400 pl-3 text-xs text-rose-900">
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
-                      <div>
-                        <strong className="mr-1">避坑：</strong>
-                        <MathText text={activeCard.pitfall} className="inline" />
-                      </div>
-                    </div>
-                  )}
+                  <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-sky-600">
+                    <RotateCw className="h-3.5 w-3.5" />
+                    <span>点击卡片或按</span>
+                    <kbd className="kbd-cap">Space</kbd>
+                    <span>翻看答案</span>
+                  </div>
                 </div>
 
-                <div className="text-center text-[11px] font-semibold text-slate-400">
-                  点下方评价掌握度（快捷键 1 / 2 / 3）
+                {/* Back */}
+                <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between overflow-y-auto rounded-[32px] border border-emerald-200/80 bg-gradient-to-br from-white via-emerald-50/35 to-sky-50/40 p-7 shadow-xl shadow-emerald-900/5 sm:p-9">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-emerald-700">答案与口诀</span>
+                    <span className="text-xs text-slate-500">再次点击翻回</span>
+                  </div>
+
+                  <div className="my-auto space-y-4 py-4">
+                    <div className="text-base leading-relaxed text-slate-800">
+                      <MathText text={activeCard.back} />
+                    </div>
+
+                    {activeCard.mnemonic && (
+                      <div className="flex items-start gap-2 border-l-2 border-amber-400 pl-3 text-xs text-amber-950">
+                        <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <div>
+                          <strong className="mr-1">口诀：</strong>
+                          <MathText text={activeCard.mnemonic} inline />
+                        </div>
+                      </div>
+                    )}
+
+                    {activeCard.pitfall && (
+                      <div className="flex items-start gap-2 border-l-2 border-rose-400 pl-3 text-xs text-rose-900">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                        <div>
+                          <strong className="mr-1">避坑：</strong>
+                          <MathText text={activeCard.pitfall} inline />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-slate-500">
+                    <span>点下方评价掌握度，快捷键</span>
+                    <kbd className="kbd-cap">1</kbd>
+                    <kbd className="kbd-cap">2</kbd>
+                    <kbd className="kbd-cap">3</kbd>
+                  </div>
                 </div>
               </div>
             </div>

@@ -7,6 +7,7 @@ export const calculusCourse: Course = {
   code: 'MATH101 · 期末高频冲刺',
   accent: 'sky',
   emoji: '📐',
+  group: '示例课程',
   examHint: '中值定理证明大题 + 洛必达/泰勒求极限占期末卷面约 28% 分值',
   isPreset: true,
   createdAt: Date.now() - 86400000 * 3,

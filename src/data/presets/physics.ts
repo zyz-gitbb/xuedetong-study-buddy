@@ -7,6 +7,7 @@ export const physicsCourse: Course = {
   code: 'PHYS102 · 期末压轴专题',
   accent: 'amber',
   emoji: '⚡',
+  group: '示例课程',
   examHint: '对称性求场强 + 动生/感生电动势计算是北化大物期末核心大题',
   isPreset: true,
   createdAt: Date.now() - 86400000,

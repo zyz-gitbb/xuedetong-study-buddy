@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Loader2, Sparkles, Upload } from 'lucide-react';
+import { AlertTriangle, KeyRound, Loader2, RotateCcw, Sparkles, Upload } from 'lucide-react';
 import { PRESET_COURSES } from './data/presets';
 import {
   AIConfig,
@@ -17,14 +17,17 @@ import {
   WorkbenchTab,
 } from './types';
 import {
+  clearDismissedPresetIds,
   exportBackupJson,
   importBackupJson,
   loadAIConfig,
   loadChatHistory,
   loadCourses,
+  loadDismissedPresetIds,
   saveAIConfig,
   saveChatHistory,
   saveCourses,
+  saveDismissedPresetIds,
 } from './services/storage';
 import {
   calculateCourseAnalytics,
@@ -58,8 +61,15 @@ import { TutorPanel } from './components/TutorPanel';
 import { QuizPanel } from './components/QuizPanel';
 import { FlashcardDeck } from './components/FlashcardDeck';
 import { ImportModal } from './components/ImportModal';
+import { CourseOrganizerModal } from './components/CourseOrganizerModal';
 import { AISettingsModal, ProviderPresetOption } from './components/AISettingsModal';
 import { ToastContainer } from './components/ToastContainer';
+import { inferAccentFromHex, normalizeHexColor } from './components/theme';
+import {
+  getExistingGroups,
+  getGroupColorMap,
+  normalizeGroupName,
+} from './services/courseGroups';
 
 function togglePrereqNode(nodes: PrerequisiteNode[], targetId: string): PrerequisiteNode[] {
   return nodes.map((node) => {
@@ -109,7 +119,9 @@ export default function App() {
   const [activeConceptId, setActiveConceptId] = useState<string>('');
   const [quizFocusConceptId, setQuizFocusConceptId] = useState<string | null>(null);
   const [activeQuizId, setActiveQuizId] = useState<string | null>(null);
-  const [generatingQuizByCourse, setGeneratingQuizByCourse] = useState<Record<string, boolean>>({});
+  const [generatingQuizByCourse, setGeneratingQuizByCourse] = useState<
+    Record<string, { generated: number; target: number }>
+  >({});
   const [pendingNewQuizByCourse, setPendingNewQuizByCourse] = useState<
     Record<string, { count: number; firstQuizId: string }>
   >({});
@@ -126,6 +138,10 @@ export default function App() {
   // Default to clean single-column focus mode; slide out original slides on demand or citation click!
   const [showReader, setShowReader] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importDefaults, setImportDefaults] = useState<{ group?: string; color?: string } | null>(
+    null
+  );
+  const [organizerOpen, setOrganizerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isReEnriching, setIsReEnriching] = useState(false);
   const [reEnrichStage, setReEnrichStage] = useState('');
@@ -147,8 +163,23 @@ export default function App() {
   );
 
   const analytics = useMemo(
-    () => calculateCourseAnalytics(activeCourse),
+    () => (activeCourse ? calculateCourseAnalytics(activeCourse) : null),
     [activeCourse]
+  );
+
+  const existingGroups = useMemo(() => getExistingGroups(courses), [courses]);
+  const userExistingGroups = useMemo(
+    () =>
+      existingGroups.filter((groupName) => {
+        const members = courses.filter((c) => normalizeGroupName(c.group) === groupName);
+        return members.some((c) => !c.isPreset);
+      }),
+    [courses, existingGroups]
+  );
+  const groupColors = useMemo(() => getGroupColorMap(courses), [courses]);
+  const hasMissingPresets = useMemo(
+    () => PRESET_COURSES.some((preset) => !courses.some((c) => c.id === preset.id)),
+    [courses]
   );
 
   const onlineReady = useMemo(() => isOnlineAIReady(aiConfig), [aiConfig]);
@@ -232,6 +263,7 @@ export default function App() {
 
   const updateActiveCourse = useCallback(
     (updater: (course: Course) => Course) => {
+      if (!activeCourse) return;
       setCourses((prev) =>
         prev.map((course) => (course.id === activeCourse.id ? updater(course) : course))
       );
@@ -731,10 +763,15 @@ export default function App() {
   const handleGenerateMoreQuizzes = async (
     focusConceptId?: string
   ): Promise<void> => {
+    if (!activeCourse) return;
     const targetCourse = activeCourse;
+    const targetCount = 5;
     if (generatingQuizLockRef.current[targetCourse.id]) return;
     generatingQuizLockRef.current[targetCourse.id] = true;
-    setGeneratingQuizByCourse((prev) => ({ ...prev, [targetCourse.id]: true }));
+    setGeneratingQuizByCourse((prev) => ({
+      ...prev,
+      [targetCourse.id]: { generated: 0, target: targetCount },
+    }));
     setPendingNewQuizByCourse((prev) => {
       if (!prev[targetCourse.id]) return prev;
       const next = { ...prev };
@@ -742,37 +779,92 @@ export default function App() {
       return next;
     });
 
+    const streamedIds = new Set<string>();
+    let firstNewQuizId: string | null = null;
+    let jumpedToFirst = false;
     let statusInfo: { usedOnlineAI: boolean; error?: string } | undefined;
+
+    const commitQuizBatchItem = (question: QuizQuestion, generatedCount: number, target: number) => {
+      streamedIds.add(question.id);
+      if (!firstNewQuizId) firstNewQuizId = question.id;
+
+      setCourses((prev) =>
+        prev.map((course) => {
+          if (course.id !== targetCourse.id) return course;
+          if (course.quizzes.some((q) => q.id === question.id)) return course;
+          const batchCountBefore = course.quizzes.filter((q) => streamedIds.has(q.id)).length;
+          const nextQuizzes = [...course.quizzes];
+          nextQuizzes.splice(batchCountBefore, 0, question);
+          return { ...course, quizzes: nextQuizzes };
+        })
+      );
+
+      setGeneratingQuizByCourse((prev) => ({
+        ...prev,
+        [targetCourse.id]: { generated: generatedCount, target },
+      }));
+
+      const canAutoJump =
+        activeTabRef.current === 'quiz' &&
+        activeCourseIdRef.current === targetCourse.id &&
+        !quizReadingExplainRef.current;
+
+      if (!jumpedToFirst && canAutoJump && firstNewQuizId) {
+        jumpedToFirst = true;
+        setActiveQuizId(firstNewQuizId);
+      } else if (!jumpedToFirst && firstNewQuizId) {
+        setPendingNewQuizByCourse((prev) => ({
+          ...prev,
+          [targetCourse.id]: { count: generatedCount, firstQuizId: firstNewQuizId! },
+        }));
+      }
+    };
+
     try {
       const newQuizzes = await generateMoreQuizzes({
         course: targetCourse,
         focusConceptId,
-        count: 5,
+        count: targetCount,
         config: aiConfig,
+        onQuestionReady: (question, progress) => {
+          commitQuizBatchItem(question, progress.generated, progress.target);
+        },
         onStatus: (info) => {
           statusInfo = info;
         },
       });
-      if (newQuizzes.length > 0) {
+
+      const unstreamed = newQuizzes.filter((q) => !streamedIds.has(q.id));
+      if (unstreamed.length > 0) {
+        if (!firstNewQuizId) firstNewQuizId = unstreamed[0].id;
         setCourses((prev) =>
-          prev.map((course) =>
-            course.id === targetCourse.id
-              ? { ...course, quizzes: [...newQuizzes, ...course.quizzes] }
-              : course
-          )
+          prev.map((course) => {
+            if (course.id !== targetCourse.id) return course;
+            const existingIds = new Set(course.quizzes.map((q) => q.id));
+            const toInsert = unstreamed.filter((q) => !existingIds.has(q.id));
+            if (toInsert.length === 0) return course;
+            const batchCountBefore = course.quizzes.filter((q) => streamedIds.has(q.id)).length;
+            const nextQuizzes = [...course.quizzes];
+            nextQuizzes.splice(batchCountBefore, 0, ...toInsert);
+            return { ...course, quizzes: nextQuizzes };
+          })
         );
         const canAutoJump =
           activeTabRef.current === 'quiz' &&
           activeCourseIdRef.current === targetCourse.id &&
           !quizReadingExplainRef.current;
-        if (canAutoJump) {
-          setActiveQuizId(newQuizzes[0].id);
-        } else {
+        if (!jumpedToFirst && canAutoJump && firstNewQuizId) {
+          jumpedToFirst = true;
+          setActiveQuizId(firstNewQuizId);
+        } else if (!jumpedToFirst && firstNewQuizId) {
           setPendingNewQuizByCourse((prev) => ({
             ...prev,
-            [targetCourse.id]: { count: newQuizzes.length, firstQuizId: newQuizzes[0].id },
+            [targetCourse.id]: { count: newQuizzes.length, firstQuizId: firstNewQuizId! },
           }));
         }
+      }
+
+      if (newQuizzes.length > 0) {
         pushToast(
           statusInfo?.usedOnlineAI
             ? `✨ AI 已结合课件细节新出 ${newQuizzes.length} 道不重复考题 🎯`
@@ -867,7 +959,8 @@ export default function App() {
     rawText?: string;
     title: string;
     accent: CourseAccent;
-    emoji: string;
+    iconColor: string;
+    group?: string;
     onProgress?: (stage: string) => void;
   }) => {
     let text = params.rawText ?? '';
@@ -892,7 +985,9 @@ export default function App() {
     const styledCourse: Course = {
       ...created,
       accent: params.accent,
-      emoji: params.emoji,
+      iconColor: normalizeHexColor(params.iconColor),
+      group: normalizeGroupName(params.group),
+      emoji: '📘',
     };
 
     setCourses((prev) => [styledCourse, ...prev]);
@@ -937,6 +1032,8 @@ export default function App() {
           ...enriched,
           id: activeCourse.id,
           accent: activeCourse.accent,
+          iconColor: activeCourse.iconColor,
+          group: activeCourse.group,
           emoji: activeCourse.emoji,
           createdAt: activeCourse.createdAt,
         };
@@ -962,15 +1059,146 @@ export default function App() {
     }
   };
 
-  const handleDeleteCustomCourse = (courseId: string) => {
-    setCourses((prev) => {
-      const remaining = prev.filter((c) => c.id !== courseId);
-      if (activeCourseId === courseId && remaining[0]) {
-        setActiveCourseId(remaining[0].id);
-      }
-      return remaining.length > 0 ? remaining : PRESET_COURSES;
-    });
-    pushToast('已移除该导入课程', 'info');
+  const handleDeleteCourse = (courseId: string) => {
+    const target = courses.find((c) => c.id === courseId);
+    if (target?.isPreset) {
+      const dismissed = loadDismissedPresetIds();
+      saveDismissedPresetIds([...dismissed, courseId]);
+    }
+    const remaining = courses.filter((c) => c.id !== courseId);
+    setCourses(remaining);
+    if (activeCourseId === courseId) {
+      setActiveCourseId(remaining[0]?.id ?? '');
+    }
+    pushToast(
+      target?.isPreset
+        ? `已删去示例课程「${target.title}」（需要时可在「收纳」中恢复）`
+        : '已移除该导入课程',
+      'info'
+    );
+  };
+
+  const handleDeleteAllPresets = () => {
+    const presetIdsToDismiss = [
+      ...loadDismissedPresetIds(),
+      ...PRESET_COURSES.map((p) => p.id),
+      ...courses.filter((c) => c.isPreset).map((c) => c.id),
+    ];
+    saveDismissedPresetIds(presetIdsToDismiss);
+    const remaining = courses.filter((c) => !c.isPreset);
+    setCourses(remaining);
+    if (activeCourse?.isPreset) {
+      setActiveCourseId(remaining[0]?.id ?? '');
+    }
+    pushToast('已删去全部示例课程（需要时可在「收纳」中随时恢复）', 'info');
+  };
+
+  const handleRestorePresets = () => {
+    clearDismissedPresetIds();
+    const existingIds = new Set(courses.map((c) => c.id));
+    const missing = structuredClone(PRESET_COURSES.filter((p) => !existingIds.has(p.id)));
+    if (missing.length === 0) return;
+    const nextCourses = [...courses, ...missing];
+    setCourses(nextCourses);
+    if (!activeCourse && missing[0]) {
+      setActiveCourseId(missing[0].id);
+      setActiveTab('overview');
+    }
+    pushToast(`已恢复 ${missing.length} 门示例课程（已收纳至「示例课程」分组）`);
+  };
+
+  const handleUpdateCourseMeta = (
+    courseId: string,
+    patch: { group?: string | null; iconColor?: string }
+  ) => {
+    setCourses((prev) =>
+      prev.map((course) => {
+        if (course.id !== courseId) return course;
+        const nextGroup =
+          patch.group === undefined
+            ? course.group
+            : patch.group === null
+              ? undefined
+              : normalizeGroupName(patch.group);
+        const nextColor =
+          patch.iconColor !== undefined
+            ? normalizeHexColor(patch.iconColor)
+            : course.iconColor;
+        const nextAccent = nextColor ? inferAccentFromHex(nextColor) : course.accent;
+        return {
+          ...course,
+          group: nextGroup,
+          iconColor: nextColor,
+          accent: nextAccent,
+        };
+      })
+    );
+    if (patch.group !== undefined) {
+      pushToast(
+        patch.group ? `已收纳至「${patch.group}」分组` : '已从分组移出为独立课程',
+        'info'
+      );
+    }
+  };
+
+  const handleBatchGroupCourses = (courseIds: string[], groupName: string, iconColor?: string) => {
+    const cleanGroup = normalizeGroupName(groupName);
+    if (!cleanGroup || courseIds.length === 0) return;
+    const idSet = new Set(courseIds);
+    const safeColor = normalizeHexColor(iconColor);
+    const nextAccent = safeColor ? inferAccentFromHex(safeColor) : undefined;
+
+    setCourses((prev) =>
+      prev.map((course) =>
+        idSet.has(course.id)
+          ? {
+              ...course,
+              group: cleanGroup,
+              iconColor: safeColor ?? course.iconColor,
+              accent: nextAccent ?? course.accent,
+            }
+          : course
+      )
+    );
+    pushToast(`已将 ${courseIds.length} 份课件收纳至「${cleanGroup}」分组 ✨`);
+  };
+
+  const handleRenameGroup = (oldName: string, newName: string) => {
+    const cleanNew = normalizeGroupName(newName);
+    if (!cleanNew || cleanNew === oldName) return;
+    setCourses((prev) =>
+      prev.map((course) =>
+        normalizeGroupName(course.group) === oldName ? { ...course, group: cleanNew } : course
+      )
+    );
+    pushToast(`分组已更名为「${cleanNew}」`, 'info');
+  };
+
+  const handleRecolorGroup = (groupName: string, iconColor: string) => {
+    const safeColor = normalizeHexColor(iconColor);
+    if (!safeColor) return;
+    const nextAccent = inferAccentFromHex(safeColor);
+    setCourses((prev) =>
+      prev.map((course) =>
+        normalizeGroupName(course.group) === groupName
+          ? { ...course, iconColor: safeColor, accent: nextAccent }
+          : course
+      )
+    );
+  };
+
+  const handleUngroupAll = (groupName: string) => {
+    setCourses((prev) =>
+      prev.map((course) =>
+        normalizeGroupName(course.group) === groupName ? { ...course, group: undefined } : course
+      )
+    );
+    pushToast(`已解散「${groupName}」分组（所有课件均完整保留）`, 'info');
+  };
+
+  const handleOpenImportForGroup = (groupName?: string, color?: string) => {
+    setImportDefaults(groupName ? { group: groupName, color } : null);
+    setImportOpen(true);
   };
 
   const handleSaveAIConfig = (nextConfig: AIConfig) => {
@@ -1006,6 +1234,7 @@ export default function App() {
   };
 
   const handleResetPresets = () => {
+    clearDismissedPresetIds();
     const fresh = structuredClone(PRESET_COURSES);
     setCourses(fresh);
     setActiveCourseId(fresh[0].id);
@@ -1015,13 +1244,11 @@ export default function App() {
     setSettingsOpen(false);
   };
 
-  if (!activeCourse) return null;
-
   return (
     <div className="flex min-h-screen flex-col">
       <Navbar
         courses={courses}
-        activeCourseId={activeCourse.id}
+        activeCourseId={activeCourse?.id ?? ''}
         aiConfig={aiConfig}
         isOnlineReady={onlineReady}
         onSelectCourse={(id) => {
@@ -1029,11 +1256,63 @@ export default function App() {
           setActiveTab('overview');
           setShowReader(false);
         }}
-        onDeleteCustomCourse={handleDeleteCustomCourse}
-        onOpenImport={() => setImportOpen(true)}
+        onDeleteCourse={handleDeleteCourse}
+        onDeleteAllPresets={handleDeleteAllPresets}
+        onOpenImport={() => {
+          setImportDefaults(null);
+          setImportOpen(true);
+        }}
+        onOpenImportForGroup={handleOpenImportForGroup}
+        onOpenOrganizer={() => setOrganizerOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {!activeCourse || !analytics ? (
+        <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 py-12 sm:px-6">
+          <div className="animate-fade-up w-full rounded-[32px] border border-sky-100/90 bg-white px-6 py-10 text-center shadow-lg shadow-sky-900/5 sm:px-10">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 via-cyan-500 to-teal-400 text-white shadow-md shadow-sky-500/20">
+              <Sparkles className="h-7 w-7" />
+            </div>
+            <h2 className="mt-5 text-2xl font-black tracking-tight text-slate-900 sm:text-3xl">
+              工作台已清空，导入你的复习课件吧
+            </h2>
+            <p className="mx-auto mt-3 max-w-lg text-sm leading-relaxed text-slate-500">
+              要体验完整的 AI 深度提炼考点、前置补盲、紧扣课件答疑与定制刷题功能，请在右上方配置你的 AI Key，并导入要复习的 PPT / PDF / Word 课件。
+            </p>
+            <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setImportDefaults(null);
+                  setImportOpen(true);
+                }}
+                className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-sky-500 to-teal-500 px-6 py-3 text-sm font-extrabold text-white shadow-md shadow-sky-500/25 transition-colors hover:from-sky-600 hover:to-teal-600"
+              >
+                <Upload className="h-4 w-4" />
+                <span>导入要复习的课程</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex items-center gap-2 rounded-full border border-sky-200 bg-sky-50/90 px-5 py-3 text-sm font-bold text-sky-700 transition-colors hover:bg-sky-100"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>{onlineReady ? '管理右上角 AI Key' : '去右上方配置 AI Key'}</span>
+              </button>
+            </div>
+            <div className="mt-6 border-t border-slate-100 pt-4">
+              <button
+                type="button"
+                onClick={handleRestorePresets}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 transition-colors hover:text-sky-700"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>重新恢复 3 门示范示例课程</span>
+              </button>
+            </div>
+          </div>
+        </main>
+      ) : (
       <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6">
         {/* Stepped Navigation Strip */}
         <WorkbenchTabs
@@ -1119,10 +1398,17 @@ export default function App() {
           <CourseOverview
             course={activeCourse}
             analytics={analytics}
+            isOnlineReady={onlineReady}
             isReEnriching={isReEnriching}
             onNavigate={handleNavigate}
             onToggleMastery={handleToggleMastery}
-            onOpenImport={() => setImportOpen(true)}
+            onOpenImport={() => {
+              setImportDefaults(null);
+              setImportOpen(true);
+            }}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenOrganizer={() => setOrganizerOpen(true)}
+            onDeleteAllPresets={handleDeleteAllPresets}
             onReEnrichCourse={() => void handleReEnrichCourse()}
           />
         ) : (
@@ -1211,6 +1497,7 @@ export default function App() {
                   activeQuizId={activeQuizId}
                   isOnlineReady={onlineReady}
                   isGeneratingQuizzes={Boolean(generatingQuizByCourse[activeCourse.id])}
+                  quizGenProgress={generatingQuizByCourse[activeCourse.id] ?? null}
                   pendingNewQuiz={pendingNewQuizByCourse[activeCourse.id] ?? null}
                   explainingQuizById={explainingQuizById}
                   verifyingQuizById={verifyingQuizById}
@@ -1253,6 +1540,7 @@ export default function App() {
           </div>
         )}
       </main>
+      )}
 
       <footer className="mt-8 py-5 text-center text-xs text-slate-400">
         学得通 · BUCT 期末学习搭子
@@ -1261,8 +1549,41 @@ export default function App() {
       <ImportModal
         open={importOpen}
         isOnlineAIReady={onlineReady}
-        onClose={() => setImportOpen(false)}
+        existingGroups={userExistingGroups}
+        groupColors={groupColors}
+        initialGroup={importDefaults?.group}
+        initialColor={importDefaults?.color}
+        onClose={() => {
+          setImportOpen(false);
+          setImportDefaults(null);
+        }}
         onImportFile={handleImportCourse}
+      />
+
+      <CourseOrganizerModal
+        open={organizerOpen}
+        courses={courses}
+        activeCourseId={activeCourse?.id ?? ''}
+        hasMissingPresets={hasMissingPresets}
+        onClose={() => setOrganizerOpen(false)}
+        onSelectCourse={(id) => {
+          setActiveCourseId(id);
+          setActiveTab('overview');
+          setShowReader(false);
+        }}
+        onDeleteCourse={handleDeleteCourse}
+        onDeleteAllPresets={handleDeleteAllPresets}
+        onRestorePresets={handleRestorePresets}
+        onUpdateCourseMeta={handleUpdateCourseMeta}
+        onBatchGroupCourses={handleBatchGroupCourses}
+        onRenameGroup={handleRenameGroup}
+        onRecolorGroup={handleRecolorGroup}
+        onUngroupAll={handleUngroupAll}
+        onOpenImport={() => {
+          setImportDefaults(null);
+          setImportOpen(true);
+        }}
+        onOpenImportForGroup={handleOpenImportForGroup}
       />
 
       <AISettingsModal

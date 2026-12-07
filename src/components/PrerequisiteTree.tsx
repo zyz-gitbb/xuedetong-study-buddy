@@ -178,10 +178,10 @@ const PrereqBranchCard: React.FC<PrereqBranchCardProps> = ({
               </div>
             )}
 
-            <p className="text-xs leading-relaxed text-slate-500">
+            <div className="text-xs leading-relaxed text-slate-500">
               <strong className="text-slate-700">为什么影响上层考点：</strong>
-              <MathText text={node.bridgeToParent} className="inline" />
-            </p>
+              <MathText text={node.bridgeToParent} inline />
+            </div>
 
             {/* Clean Action Row */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -321,7 +321,7 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
 
   return (
     <div className="animate-fade-up space-y-6">
-      {/* Lightweight Concept Pills (No Wrapping Box) */}
+      {/* Tidy Aligned Concept Pills (Original Vibrant Palette Preserved) */}
       <div className="flex flex-wrap items-center gap-2">
         {course.concepts.map((c) => {
           const isSelected = c.id === activeConcept.id;
@@ -342,9 +342,9 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
                   : 'border-slate-200/70 bg-white text-slate-600 hover:border-sky-200 hover:text-slate-900'
               }`}
             >
-              <span className={`h-2 w-2 rounded-full ${isSelected ? 'bg-white' : m.dot}`} />
+              <span className={`h-2 w-2 shrink-0 rounded-full ${isSelected ? 'bg-white' : m.dot}`} />
               {linkedSection && (
-                <span className={`text-[10px] font-extrabold ${isSelected ? 'text-white/85' : 'text-sky-600'}`}>
+                <span className={`shrink-0 text-[10px] font-extrabold tabular-nums ${isSelected ? 'text-white/90' : 'text-sky-600'}`}>
                   第{linkedSection.order}讲
                 </span>
               )}

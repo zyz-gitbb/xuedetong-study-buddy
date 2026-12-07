@@ -122,6 +122,8 @@ export interface Course {
   code: string;
   accent: CourseAccent;
   emoji: string;
+  iconColor?: string;
+  group?: string;
   examHint: string;
   isPreset?: boolean;
   sourceFileName?: string;

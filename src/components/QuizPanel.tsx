@@ -31,6 +31,7 @@ interface QuizPanelProps {
   activeQuizId?: string | null;
   isOnlineReady: boolean;
   isGeneratingQuizzes: boolean;
+  quizGenProgress?: { generated: number; target: number } | null;
   pendingNewQuiz: { count: number; firstQuizId: string } | null;
   explainingQuizById: Record<string, { loading: boolean; streamingText: string; error?: string }>;
   verifyingQuizById: Record<string, boolean>;
@@ -66,6 +67,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
   activeQuizId,
   isOnlineReady,
   isGeneratingQuizzes,
+  quizGenProgress,
   pendingNewQuiz,
   explainingQuizById,
   verifyingQuizById,
@@ -270,7 +272,11 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
             {isGenerating ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>正在出 5 道新题…</span>
+                <span className="tabular-nums">
+                  {quizGenProgress && quizGenProgress.generated > 0
+                    ? `已出 ${quizGenProgress.generated}/${quizGenProgress.target} 道，继续生成…`
+                    : '极速出题中…'}
+                </span>
               </>
             ) : (
               <>
@@ -357,10 +363,10 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
           {/* Progress Bar + Persistent Answer Status Strip */}
           <div className="space-y-2.5 px-1">
             <div className="flex items-center gap-3">
-              <span className="text-xs font-extrabold text-slate-500">
+              <span className="text-xs font-extrabold text-slate-600 tabular-nums">
                 第 {safeIdx + 1} / {filteredQuestions.length} 题
                 {answeredInList.length > 0 && (
-                  <span className="ml-2 font-semibold text-slate-400">
+                  <span className="ml-2 font-semibold text-slate-500">
                     （已做 {answeredInList.length} · 对 {correctInList.length}）
                   </span>
                 )}
@@ -412,7 +418,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                       type="button"
                       onClick={() => goToIndex(idx)}
                       title={`第 ${idx + 1} 题${qResult === 'correct' ? '（已答对）' : qResult === 'wrong' ? '（已答错）' : '（未作答）'}`}
-                      className={`flex h-6 min-w-6 items-center justify-center rounded-full border px-1.5 text-[11px] font-bold transition ${pillStyle} ${
+                      className={`flex h-6 min-w-6 items-center justify-center rounded-full border px-1.5 text-[11px] font-bold tabular-nums transition ${pillStyle} ${
                         isCurrent ? 'ring-2 ring-sky-500 ring-offset-1' : ''
                       }`}
                     >

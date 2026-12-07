@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Upload,
@@ -7,35 +7,39 @@ import {
   Loader2,
   ClipboardPaste,
   AlertCircle,
+  FolderKanban,
 } from 'lucide-react';
 import { CourseAccent } from '../types';
+import { CourseIcon, ColorSwatchPicker } from './CourseIcon';
+import { ICON_COLOR_SWATCHES, inferAccentFromHex, normalizeHexColor } from './theme';
+import { guessMatchingGroup } from '../services/courseGroups';
 
 interface ImportModalProps {
   open: boolean;
   isOnlineAIReady: boolean;
+  existingGroups: string[];
+  groupColors: Record<string, string>;
+  initialGroup?: string;
+  initialColor?: string;
   onClose: () => void;
   onImportFile: (params: {
     file?: File;
     rawText?: string;
     title: string;
     accent: CourseAccent;
-    emoji: string;
+    iconColor: string;
+    group?: string;
     onProgress?: (stage: string) => void;
   }) => Promise<void>;
 }
 
-const EMOJI_CHOICES = ['📘', '🧪', '💻', '📐', '⚡', '🧬', '⚙️', '📊'];
-const ACCENT_CHOICES: { id: CourseAccent; label: string; dot: string }[] = [
-  { id: 'sky', label: '北化晴空蓝', dot: 'bg-sky-500' },
-  { id: 'teal', label: '清爽薄荷青', dot: 'bg-teal-500' },
-  { id: 'amber', label: '活力暖阳橙', dot: 'bg-amber-500' },
-  { id: 'indigo', label: '静谧学霸紫', dot: 'bg-indigo-500' },
-  { id: 'rose', label: '热情珊瑚粉', dot: 'bg-rose-500' },
-];
-
 export const ImportModal: React.FC<ImportModalProps> = ({
   open,
   isOnlineAIReady,
+  existingGroups,
+  groupColors,
+  initialGroup,
+  initialColor,
   onClose,
   onImportFile,
 }) => {
@@ -43,13 +47,31 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [rawText, setRawText] = useState('');
   const [title, setTitle] = useState('');
-  const [emoji, setEmoji] = useState('📘');
-  const [accent, setAccent] = useState<CourseAccent>('indigo');
+  const [group, setGroup] = useState('');
+  const [groupManuallyEdited, setGroupManuallyEdited] = useState(false);
+  const [iconColor, setIconColor] = useState<string>(ICON_COLOR_SWATCHES[2].hex);
   const [isDragging, setIsDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [stageText, setStageText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialGroup) {
+      setGroup(initialGroup);
+      setGroupManuallyEdited(true);
+    } else {
+      setGroup('');
+      setGroupManuallyEdited(false);
+    }
+    const presetColor =
+      normalizeHexColor(initialColor) ??
+      (initialGroup ? normalizeHexColor(groupColors[initialGroup]) : undefined) ??
+      ICON_COLOR_SWATCHES[2].hex;
+    setIconColor(presetColor);
+    setError(null);
+  }, [open, initialGroup, initialColor, groupColors]);
 
   if (!open) return null;
 
@@ -57,8 +79,26 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     if (!file) return;
     setSelectedFile(file);
     setError(null);
+    const cleanedName = file.name.replace(/\.(pdf|ppt|pptx|docx|md|txt|csv)$/i, '');
     if (!title.trim()) {
-      setTitle(file.name.replace(/\.(pdf|ppt|pptx|docx|md|txt|csv)$/i, ''));
+      setTitle(cleanedName);
+    }
+    if (!groupManuallyEdited) {
+      const matchedGroup = guessMatchingGroup(cleanedName, existingGroups);
+      if (matchedGroup) {
+        setGroup(matchedGroup);
+        if (groupColors[matchedGroup]) {
+          setIconColor(groupColors[matchedGroup]);
+        }
+      }
+    }
+  };
+
+  const handleSelectGroupChip = (targetGroup: string) => {
+    setGroup(targetGroup);
+    setGroupManuallyEdited(true);
+    if (targetGroup && groupColors[targetGroup]) {
+      setIconColor(groupColors[targetGroup]);
     }
   };
 
@@ -78,22 +118,26 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     const finalTitle =
       title.trim() ||
       (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : '我的期末复习笔记');
+    const safeColor = normalizeHexColor(iconColor) ?? ICON_COLOR_SWATCHES[2].hex;
+    const trimmedGroup = group.trim() || undefined;
 
     setLoading(true);
-    setStageText('正在本地提取课件文本并过滤封面与代码噪音…');
+    setStageText('正在本地提取课件文本并过滤封面与冗余代码…');
     try {
       await onImportFile({
         file: tab === 'file' ? selectedFile || undefined : undefined,
         rawText: tab === 'paste' ? rawText : undefined,
         title: finalTitle,
-        accent,
-        emoji,
+        accent: inferAccentFromHex(safeColor),
+        iconColor: safeColor,
+        group: trimmedGroup,
         onProgress: (msg) => setStageText(msg),
       });
-      // Reset
       setSelectedFile(null);
       setRawText('');
       setTitle('');
+      setGroup('');
+      setGroupManuallyEdited(false);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '导入解析失败，请检查文件格式后重试');
@@ -104,8 +148,19 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-      <div className="animate-fade-up w-full max-w-xl overflow-hidden rounded-3xl border border-white/80 bg-white shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+      onClick={() => {
+        if (!loading) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="导入课件或复习笔记"
+        onClick={(e) => e.stopPropagation()}
+        className="animate-fade-up max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl border border-white/80 bg-white shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-sky-50 via-white to-teal-50 px-6 py-4">
           <div className="flex items-center gap-2.5">
@@ -122,7 +177,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+            className="rounded-xl p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-5 w-5" />
           </button>
@@ -137,7 +192,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 setTab('file');
                 setError(null);
               }}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors ${
                 tab === 'file' ? 'bg-white text-sky-700 shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -150,7 +205,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 setTab('paste');
                 setError(null);
               }}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
+              className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors ${
                 tab === 'paste' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-600'
               }`}
             >
@@ -172,7 +227,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 handleFilePick(e.dataTransfer.files[0]);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className={`cursor-pointer rounded-3xl border-2 border-dashed p-7 text-center transition ${
+              className={`cursor-pointer rounded-3xl border-2 border-dashed p-6 text-center transition-colors ${
                 isDragging
                   ? 'border-sky-500 bg-sky-50/90'
                   : selectedFile
@@ -187,16 +242,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 className="hidden"
                 onChange={(e) => handleFilePick(e.target.files?.[0])}
               />
-              <Upload className="mx-auto h-8 w-8 text-sky-500" />
+              <Upload className="mx-auto h-7 w-7 text-sky-500" />
               {selectedFile ? (
-                <div className="mt-2.5">
+                <div className="mt-2">
                   <p className="text-sm font-extrabold text-emerald-800">{selectedFile.name}</p>
-                  <p className="mt-0.5 text-xs text-emerald-600">
+                  <p className="mt-0.5 text-xs text-emerald-600 tabular-nums">
                     {(selectedFile.size / 1024).toFixed(1)} KB · 点击可更换文件
                   </p>
                 </div>
               ) : (
-                <div className="mt-2.5">
+                <div className="mt-2">
                   <p className="text-sm font-bold text-slate-800">拖拽课件到这里，或点击选择文件</p>
                   <p className="mt-1 text-xs text-slate-500">
                     支持 PDF、PowerPoint (.ppt / .pptx)、Word (.docx)、Markdown (.md)、TXT
@@ -207,7 +262,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           ) : (
             <div>
               <textarea
-                rows={6}
+                rows={5}
                 value={rawText}
                 onChange={(e) => setRawText(e.target.value)}
                 placeholder="把复习提纲、老师画的重点、课本核心段落直接粘贴到这里（支持 Markdown 标题和 $LaTeX$ 公式）…"
@@ -216,60 +271,96 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             </div>
           )}
 
-          {/* Course Title + Emoji + Color */}
-          <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">课程名称</label>
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="例如：物理化学 · 化学平衡专题"
-                className="w-full rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-sky-400 focus:bg-white"
-              />
-            </div>
-
+          {/* Course Title + Optional Collection Group + Icon Color */}
+          <div className="space-y-3.5">
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1.5 block text-xs font-bold text-slate-700">课程图标</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {EMOJI_CHOICES.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => setEmoji(em)}
-                      className={`flex h-8 w-8 items-center justify-center rounded-xl border text-base transition ${
-                        emoji === em
-                          ? 'border-sky-400 bg-sky-50 ring-2 ring-sky-200'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }`}
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  课件 / 章节名称
+                </label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="例如：单片机4-2中断系统"
+                  className="w-full rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-sky-400 focus:bg-white"
+                />
               </div>
 
               <div>
-                <label className="mb-1.5 block text-xs font-bold text-slate-700">主题色</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {ACCENT_CHOICES.map((c) => (
+                <label className="mb-1 flex items-center gap-1 text-xs font-bold text-slate-700">
+                  <FolderKanban className="h-3.5 w-3.5 text-sky-500" />
+                  <span>收纳到课程分组（可选）</span>
+                </label>
+                <input
+                  type="text"
+                  value={group}
+                  onChange={(e) => {
+                    setGroup(e.target.value);
+                    setGroupManuallyEdited(true);
+                  }}
+                  placeholder="留空则独立显示，如填：单片机"
+                  className="w-full rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-sky-400 focus:bg-white"
+                />
+              </div>
+            </div>
+
+            {existingGroups.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-400">快速归类：</span>
+                <button
+                  type="button"
+                  onClick={() => handleSelectGroupChip('')}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                    !group.trim()
+                      ? 'border-sky-400 bg-sky-50 text-sky-700'
+                      : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                  }`}
+                >
+                  不分组（独立）
+                </button>
+                {existingGroups.map((g) => {
+                  const selected = group.trim() === g;
+                  return (
                     <button
-                      key={c.id}
+                      key={g}
                       type="button"
-                      onClick={() => setAccent(c.id)}
-                      title={c.label}
-                      className={`flex h-8 w-8 items-center justify-center rounded-xl border transition ${
-                        accent === c.id
-                          ? 'border-slate-800 ring-2 ring-slate-200'
-                          : 'border-slate-200 bg-white'
+                      onClick={() => handleSelectGroupChip(g)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                        selected
+                          ? 'border-sky-400 bg-sky-50 text-sky-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                       }`}
                     >
-                      <span className={`h-4 w-4 rounded-full ${c.dot}`} />
+                      <CourseIcon
+                        variant="folder"
+                        color={groupColors[g] ?? ICON_COLOR_SWATCHES[0].hex}
+                        size="sm"
+                        className="h-3.5 w-3.5"
+                      />
+                      <span>{g}</span>
                     </button>
-                  ))}
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Unified Icon Live Preview + Custom Color Picker */}
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-700">图标与主题颜色</label>
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 shadow-2xs">
+                  <CourseIcon
+                    variant={group.trim() ? 'folder' : 'book'}
+                    color={iconColor}
+                    size="sm"
+                  />
+                  <span className="max-w-[140px] truncate">
+                    {group.trim() || title.trim() || '预览效果'}
+                  </span>
                 </div>
               </div>
+              <ColorSwatchPicker value={iconColor} onChange={setIconColor} />
             </div>
           </div>
 
@@ -296,7 +387,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             <button
               type="submit"
               disabled={loading}
-              className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-sky-500 to-teal-500 px-5 py-2.5 text-sm font-bold text-white shadow-md shadow-sky-500/25 transition hover:from-sky-600 hover:to-teal-600 disabled:opacity-60"
+              className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-sky-500 to-teal-500 px-5 py-2.5 text-sm font-bold text-white shadow-md shadow-sky-500/25 transition-colors hover:from-sky-600 hover:to-teal-600 disabled:opacity-60"
             >
               {loading ? (
                 <>

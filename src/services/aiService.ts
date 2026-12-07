@@ -246,7 +246,11 @@ function firstChoice(payload: unknown): Record<string, unknown> | undefined {
   return isRecord(choice) ? choice : undefined;
 }
 
-async function readEventStream(body: ReadableStream<Uint8Array>, onChunk: OnChunk): Promise<string> {
+async function readEventStream(
+  body: ReadableStream<Uint8Array>,
+  onChunk: OnChunk,
+  onActivity?: () => void,
+): Promise<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
@@ -270,9 +274,11 @@ async function readEventStream(body: ReadableStream<Uint8Array>, onChunk: OnChun
     const delta = choice?.delta;
     if (isRecord(delta) && typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
       sawReasoning = true;
+      onActivity?.();
     }
     if (isRecord(delta) && typeof delta.content === 'string' && delta.content) {
       content += delta.content;
+      onActivity?.();
       notifyChunk(onChunk, content);
     }
   }
@@ -285,6 +291,7 @@ async function readEventStream(body: ReadableStream<Uint8Array>, onChunk: OnChun
   try {
     while (!completed) {
       const { value, done } = await reader.read();
+      if (value && value.byteLength > 0) onActivity?.();
       pending += decoder.decode(value, { stream: !done });
       const lines = pending.split(/\r\n|\n|\r(?!$)/u);
       pending = lines.pop() ?? '';
@@ -317,9 +324,21 @@ async function readEventStream(body: ReadableStream<Uint8Array>, onChunk: OnChun
 }
 
 const ZHIPU_FREE_POOL = ['glm-4-flash-250414', 'glm-4-flash', 'glm-4.5-flash', 'glm-4.7-flash'];
+let lastHealthyZhipuModel: string | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface CompletionRequestOptions {
+  timeoutMs?: number;
+  stallTimeoutMs?: number;
+  maxTokens?: number;
+  omitMaxTokens?: boolean;
+  jsonMode?: boolean;
+  temperature?: number;
+  disableThinking?: boolean;
+  externalSignal?: AbortSignal;
 }
 
 async function requestCompletionSingle(
@@ -327,25 +346,53 @@ async function requestCompletionSingle(
   modelName: string,
   messages: CompletionMessage[],
   onChunk?: OnChunk,
-  options?: {
-    timeoutMs?: number;
-    maxTokens?: number;
-    omitMaxTokens?: boolean;
-    jsonMode?: boolean;
-    temperature?: number;
-    disableThinking?: boolean;
-  },
+  options?: CompletionRequestOptions,
 ): Promise<{ content: string; usedModel: string }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 45_000);
+  let abortReason: 'timeout' | 'stall' | 'external' | null = null;
+
+  const onExternalAbort = () => {
+    abortReason = 'external';
+    controller.abort();
+  };
+  if (options?.externalSignal) {
+    if (options.externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      options.externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const hardTimer = setTimeout(() => {
+    if (!abortReason) abortReason = 'timeout';
+    controller.abort();
+  }, options?.timeoutMs ?? 45_000);
+
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  const stallMs = options?.stallTimeoutMs;
+  const resetStallTimer = () => {
+    if (!stallMs) return;
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (!abortReason) abortReason = 'stall';
+      controller.abort();
+    }, stallMs);
+  };
+  if (stallMs) resetStallTimer();
+
   try {
     let response: Response;
+    const normalizedBaseUrl = config.baseUrl
+      .trim()
+      .replace(/^https?:\/\/open\.bigmodel\.cn(\/api\/paas\/v4)/iu, 'https://bigmodel.cn$1')
+      .replace(/\/+$/u, '');
+    const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(normalizedBaseUrl);
+    const isQwenOrSF =
+      config.provider === 'qwen'
+      || config.provider === 'siliconflow'
+      || /dashscope\.aliyuncs\.com|siliconflow\.cn/iu.test(normalizedBaseUrl);
+
     try {
-      const normalizedBaseUrl = config.baseUrl
-        .trim()
-        .replace(/^https?:\/\/open\.bigmodel\.cn(\/api\/paas\/v4)/iu, 'https://bigmodel.cn$1')
-        .replace(/\/+$/u, '');
-      const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(normalizedBaseUrl);
       const payload: Record<string, unknown> = {
         model: modelName,
         messages,
@@ -364,8 +411,10 @@ async function requestCompletionSingle(
       if (options?.jsonMode && onChunk === undefined && !isZhipu) {
         payload.response_format = { type: 'json_object' };
       }
-      if (isZhipu && options?.disableThinking !== false && /glm-4\.[5-9]|glm-5/iu.test(modelName)) {
+      if (isZhipu && options?.disableThinking !== false && /glm-4\.[5-9]|glm-5|glm-z1/iu.test(modelName)) {
         payload.thinking = { type: 'disabled' };
+      } else if (isQwenOrSF && options?.disableThinking === true) {
+        payload.enable_thinking = false;
       }
       response = await fetch(`${normalizedBaseUrl}/chat/completions`, {
         method: 'POST',
@@ -374,7 +423,19 @@ async function requestCompletionSingle(
         signal: controller.signal,
       });
     } catch {
-      throw new Error(controller.signal.aborted ? '接口响应超时（请稍后重试或切换模型）。' : '连接接口失败，请检查网络、服务地址和跨域设置。');
+      if (abortReason === 'external') {
+        const err = new Error('请求已提前结束') as Error & { isExternalAbort?: boolean };
+        err.isExternalAbort = true;
+        throw err;
+      }
+      const timedOut = controller.signal.aborted;
+      const err = new Error(
+        timedOut
+          ? '接口响应超时（请稍后重试或切换模型）。'
+          : '连接接口失败，请检查网络、服务地址和跨域设置。',
+      ) as Error & { isTimeout?: boolean };
+      if (timedOut) err.isTimeout = true;
+      throw err;
     }
     if (!response.ok) {
       let detail = '';
@@ -398,9 +459,39 @@ async function requestCompletionSingle(
       throw err;
     }
     if (onChunk && response.body && !response.headers.get('content-type')?.includes('json')) {
-      return { content: await readEventStream(response.body, onChunk), usedModel: modelName };
+      resetStallTimer();
+      try {
+        const streamed = await readEventStream(response.body, onChunk, resetStallTimer);
+        if (isZhipu && ZHIPU_FREE_POOL.includes(modelName)) {
+          lastHealthyZhipuModel = modelName;
+        }
+        return { content: streamed, usedModel: modelName };
+      } catch (streamErr) {
+        if (abortReason === 'external') {
+          const err = new Error('请求已提前结束') as Error & { isExternalAbort?: boolean };
+          err.isExternalAbort = true;
+          throw err;
+        }
+        if (controller.signal.aborted) {
+          const err = new Error('接口流式响应超时（请稍后重试或切换模型）。') as Error & { isTimeout?: boolean };
+          err.isTimeout = true;
+          throw err;
+        }
+        throw streamErr;
+      }
     }
-    const rawBody = parseJson(await response.text());
+    let responseText: string;
+    try {
+      responseText = await response.text();
+    } catch {
+      const timedOut = controller.signal.aborted;
+      const err = new Error(
+        timedOut ? '接口响应超时（请稍后重试或切换模型）。' : '读取接口响应失败，请稍后重试。',
+      ) as Error & { isTimeout?: boolean };
+      if (timedOut) err.isTimeout = true;
+      throw err;
+    }
+    const rawBody = parseJson(responseText);
     if (isRecord(rawBody) && isRecord(rawBody.error)) {
       const code = rawBody.error.code ? `错误码 ${String(rawBody.error.code)}：` : '';
       const msg = typeof rawBody.error.message === 'string' ? rawBody.error.message : '接口返回错误';
@@ -422,10 +513,15 @@ async function requestCompletionSingle(
       if (hasReasoning) err.reasoningExhausted = true;
       throw err;
     }
+    if (isZhipu && ZHIPU_FREE_POOL.includes(modelName)) {
+      lastHealthyZhipuModel = modelName;
+    }
     notifyChunk(onChunk, content);
     return { content, usedModel: modelName };
   } finally {
-    clearTimeout(timer);
+    clearTimeout(hardTimer);
+    if (stallTimer) clearTimeout(stallTimer);
+    options?.externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -433,13 +529,17 @@ async function requestCompletionWithMeta(
   config: AIConfig,
   messages: CompletionMessage[],
   onChunk?: OnChunk,
-  options?: { timeoutMs?: number; maxTokens?: number; jsonMode?: boolean; temperature?: number },
+  options?: CompletionRequestOptions,
 ): Promise<{ content: string; usedModel: string }> {
   const primaryModel = config.model.trim();
-  const candidates =
-    config.provider === 'zhipu' && ZHIPU_FREE_POOL.includes(primaryModel)
-      ? [primaryModel, ...ZHIPU_FREE_POOL.filter((m) => m !== primaryModel)]
-      : [primaryModel];
+  let candidates: string[] = [primaryModel];
+  if (config.provider === 'zhipu' && ZHIPU_FREE_POOL.includes(primaryModel)) {
+    const preferred =
+      lastHealthyZhipuModel && ZHIPU_FREE_POOL.includes(lastHealthyZhipuModel)
+        ? lastHealthyZhipuModel
+        : primaryModel;
+    candidates = [preferred, ...ZHIPU_FREE_POOL.filter((m) => m !== preferred)];
+  }
 
   let lastError: unknown;
   const attempts: string[] = [];
@@ -448,6 +548,9 @@ async function requestCompletionWithMeta(
     try {
       return await requestCompletionSingle(config, modelName, messages, onChunk, options);
     } catch (error) {
+      if ((error as { isExternalAbort?: boolean })?.isExternalAbort) {
+        throw error;
+      }
       lastError = error;
       const status = (error as { status?: number })?.status;
       const reasoningExhausted = Boolean((error as { reasoningExhausted?: boolean })?.reasoningExhausted);
@@ -462,12 +565,16 @@ async function requestCompletionWithMeta(
             timeoutMs: Math.max(options?.timeoutMs ?? 60_000, 95_000),
           });
         } catch (retryErr) {
+          if ((retryErr as { isExternalAbort?: boolean })?.isExternalAbort) throw retryErr;
           lastError = retryErr;
         }
       }
 
-      // Retry once without optional flags (jsonMode / thinking) if endpoint returned HTTP 400
-      if (status === 400 && (options?.jsonMode || /glm-4\.[5-9]|glm-5/iu.test(modelName))) {
+      // Retry once without optional flags (jsonMode / thinking / enable_thinking) if endpoint returned HTTP 400
+      if (
+        status === 400
+        && (options?.jsonMode || options?.disableThinking === true || /glm-4\.[5-9]|glm-5|glm-z1/iu.test(modelName))
+      ) {
         try {
           return await requestCompletionSingle(config, modelName, messages, onChunk, {
             ...options,
@@ -475,31 +582,45 @@ async function requestCompletionWithMeta(
             disableThinking: false,
           });
         } catch (retryErr) {
+          if ((retryErr as { isExternalAbort?: boolean })?.isExternalAbort) throw retryErr;
           lastError = retryErr;
         }
       }
       const nextStatus = (lastError as { status?: number })?.status;
       const nextCode = (lastError as { code?: string })?.code;
+      const nextTimeout = Boolean((lastError as { isTimeout?: boolean })?.isTimeout);
       const nextMsg = lastError instanceof Error ? lastError.message : '未知错误';
-      attempts.push(`${modelName}(${nextStatus ?? 'err'}${nextCode ? `/${nextCode}` : ''})`);
+      attempts.push(`${modelName}(${nextTimeout ? 'timeout' : nextStatus ?? 'err'}${nextCode ? `/${nextCode}` : ''})`);
 
       const canFailover =
         i < candidates.length - 1
-        && (nextStatus === 429 || nextStatus === 400 || nextStatus === 404 || nextStatus === 500 || nextStatus === 502 || nextStatus === 503);
+        && (nextTimeout
+          || nextStatus === 429
+          || nextStatus === 400
+          || nextStatus === 404
+          || nextStatus === 500
+          || nextStatus === 502
+          || nextStatus === 503);
       if (canFailover) {
-        if (nextStatus === 429) await sleep(1100 + Math.floor(Math.random() * 500));
+        if (lastHealthyZhipuModel === modelName) {
+          lastHealthyZhipuModel = null;
+        }
+        if (nextStatus === 429) await sleep(900 + Math.floor(Math.random() * 400));
         continue;
       }
       // Single-model 429 brief retry once
       if (candidates.length === 1 && nextStatus === 429) {
-        await sleep(1600);
+        await sleep(1400);
         return await requestCompletionSingle(config, modelName, messages, onChunk, options);
       }
       if (attempts.length > 1) {
         const all429 = attempts.every((a) => a.includes('(429'));
+        const allTimeout = attempts.every((a) => a.includes('(timeout'));
         const hint = all429
-          ? '智谱免费池当前处于高峰拥堵期，建议稍等 1 分钟再点重提，或在设置中切换「硅基流动」免费模型 / DeepSeek。'
-          : nextMsg;
+          ? '智谱免费池当前处于高峰拥堵期，建议稍等 1 分钟再试，或在设置中切换「硅基流动」免费模型 / DeepSeek。'
+          : allTimeout
+            ? '智谱免费节点当前响应缓慢超时，建议稍后重试或在右上角切换其他在线模型。'
+            : nextMsg;
         throw new Error(`${hint}［已依次尝试：${attempts.join(' → ')}］`);
       }
       throw lastError;
@@ -512,7 +633,7 @@ async function requestCompletion(
   config: AIConfig,
   messages: CompletionMessage[],
   onChunk?: OnChunk,
-  options?: { timeoutMs?: number; maxTokens?: number; jsonMode?: boolean; temperature?: number },
+  options?: CompletionRequestOptions,
 ): Promise<string> {
   const { content } = await requestCompletionWithMeta(config, messages, onChunk, options);
   return content;
@@ -1173,17 +1294,34 @@ export function isNearDuplicateText(
   return jaccard >= jaccardThreshold || containment >= containThreshold;
 }
 
-function collectCommonCourseTokens(existing: QuizQuestion[]): Set<string> {
-  if (existing.length < 4) return new Set();
+function isOfflineBoilerplateQuiz(item: QuizQuestion): boolean {
+  return (
+    /^关于「.+」，下列哪一项描述最准确？$/u.test(item.question)
+    || /^在「.+」的期末考题中，下列哪条避坑要点最关键？$/u.test(item.question)
+    || /^关于「.+」的核心机制或直观理解，下列哪项正确？$/u.test(item.question)
+    || /^下列哪条公式或定量关系属于「.+」？$/u.test(item.question)
+    || /^在掌握「.+」前，关于前置要点「.+」的说明正确的是？$/u.test(item.question)
+    || /^判断：在《.+》涉及的「.+」应用中，忽略关键参数/u.test(item.question)
+  );
+}
+
+function collectCommonCourseTokens(existing: QuizQuestion[], courseTitle?: string): Set<string> {
+  const common = new Set<string>();
+  if (courseTitle) {
+    for (const tok of bigramSet(courseTitle)) {
+      common.add(tok);
+    }
+  }
+  const realQuestions = existing.filter((item) => !isOfflineBoilerplateQuiz(item));
+  if (realQuestions.length < 4) return common;
   const docFreq = new Map<string, number>();
-  for (const item of existing) {
+  for (const item of realQuestions) {
     for (const tok of bigramSet(item.question)) {
       docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1);
     }
   }
   // Tokens appearing in >= 40% of existing questions (e.g. "80c51", "单片", "片机", "矩阵") are domain boilerplate
-  const threshold = Math.max(3, Math.ceil(existing.length * 0.4));
-  const common = new Set<string>();
+  const threshold = Math.max(3, Math.ceil(realQuestions.length * 0.4));
   for (const [tok, freq] of docFreq.entries()) {
     if (freq >= threshold) common.add(tok);
   }
@@ -1194,11 +1332,13 @@ export function isDuplicateQuiz(
   candidate: QuizQuestion,
   existing: QuizQuestion[],
   commonTokens?: ReadonlySet<string>,
+  relaxed = false,
 ): boolean {
   const ignored = commonTokens ?? collectCommonCourseTokens(existing);
   const normCandQ = normalize(candidate.question);
   const candAns = candidate.options[candidate.correctIndex] ?? '';
   const normCandAns = normalize(candAns);
+  const candIsBooleanAns = normCandAns === '正确' || normCandAns === '错误';
   const candCombo = `${candidate.question} ${candAns}`;
 
   return existing.some((item) => {
@@ -1206,44 +1346,60 @@ export function isDuplicateQuiz(
     if (!normCandQ || !normItemQ) return false;
     if (normCandQ === normItemQ) return true;
     if (
-      Math.min(normCandQ.length, normItemQ.length) >= 16
+      Math.min(normCandQ.length, normItemQ.length) >= 18
       && (normCandQ.includes(normItemQ) || normItemQ.includes(normCandQ))
     ) {
       return true;
     }
 
     const qSim = similarityScores(candidate.question, item.question, ignored);
+
+    // Offline fallback boilerplate questions have huge 240-char summary answers & tiny generic stems;
+    // never let them falsely kill genuine specific AI questions!
+    if (isOfflineBoilerplateQuiz(item) || relaxed) {
+      return qSim.jaccard >= 0.72;
+    }
+
     // 1. Nearly identical question stem even if answer wording differs
-    if (qSim.jaccard >= 0.60 || (qSim.containment >= 0.78 && qSim.jaccard >= 0.44)) {
+    if (qSim.jaccard >= 0.65 || (qSim.containment >= 0.82 && qSim.jaccard >= 0.48)) {
       return true;
     }
 
-    // 2. Paraphrased question targeting the SAME answer
+    // 2. Paraphrased question targeting the SAME specific (non-boolean) answer
     const itemAns = item.options[item.correctIndex] ?? '';
     const normItemAns = normalize(itemAns);
-    const aSim = similarityScores(candAns, itemAns);
-    const sameAnswer =
-      Boolean(normCandAns && normItemAns)
-      && (normCandAns === normItemAns
-        || (Math.min(normCandAns.length, normItemAns.length) >= 4
-          && (normCandAns.includes(normItemAns) || normItemAns.includes(normCandAns)))
-        || aSim.containment >= 0.55
-        || aSim.jaccard >= 0.42);
+    const itemIsBooleanAns = normItemAns === '正确' || normItemAns === '错误';
+    if (!candIsBooleanAns && !itemIsBooleanAns && normCandAns && normItemAns) {
+      const minAnsLen = Math.min(normCandAns.length, normItemAns.length);
+      const maxAnsLen = Math.max(normCandAns.length, normItemAns.length);
+      const comparableLen = maxAnsLen <= minAnsLen * 2.2;
+      const aSim = similarityScores(candAns, itemAns, ignored);
+      const sameAnswer =
+        normCandAns === normItemAns
+        || (comparableLen && minAnsLen >= 4 && (normCandAns.includes(normItemAns) || normItemAns.includes(normCandAns)))
+        || (comparableLen && aSim.containment >= 0.62 && aSim.jaccard >= 0.38)
+        || aSim.jaccard >= 0.50;
 
-    if (sameAnswer && (qSim.jaccard >= 0.34 || qSim.containment >= 0.52)) {
-      return true;
+      if (sameAnswer && (qSim.jaccard >= 0.42 || (qSim.containment >= 0.64 && qSim.jaccard >= 0.32))) {
+        return true;
+      }
     }
 
     // 3. Combined stem + answer high overlap (guarding against same fact lightly rephrased)
     const comboSim = similarityScores(candCombo, `${item.question} ${itemAns}`, ignored);
-    return comboSim.jaccard >= 0.56 && qSim.jaccard >= 0.36;
+    return comboSim.jaccard >= 0.62 && qSim.jaccard >= 0.42;
   });
 }
 
-function uniqueQuizzes(items: Array<QuizQuestion | undefined>, existing: QuizQuestion[], count: number): QuizQuestion[] {
+function uniqueQuizzes(
+  items: Array<QuizQuestion | undefined>,
+  existing: QuizQuestion[],
+  count: number,
+  courseTitle?: string,
+): QuizQuestion[] {
   const accepted: QuizQuestion[] = [];
   const pool = [...existing];
-  const commonTokens = collectCommonCourseTokens(existing);
+  const commonTokens = collectCommonCourseTokens(existing, courseTitle);
   for (const item of items) {
     if (accepted.length >= count) break;
     if (!item) continue;
@@ -1494,23 +1650,98 @@ function offlineFlashcardOptions(concept: ConceptNode): Flashcard[] {
   })] : []);
 }
 
-const QUIZ_JSON = '每道题必须包含 conceptIndex（对应考点序号，从 0 开始）、sourceFact（先从课件中核对并原样摘录对应的客观事实/公式/增减方向/高低电平，严禁凭记忆猜）、type（优先 single，每批最多 1 道 boolean）、difficulty（基础|进阶|期末真题）、question、options（单选题 4 个纯选项文字、不要带 A./B. 前缀；判断题固定为 ["正确", "错误"]）、explanation（严格依据 sourceFact 推导并写出最终结论）、correctOption（必须与 options 数组中正确答案那一栏的文字完全一字不差！）、answerLetter（"A"|"B"|"C"|"D"，判断题填 "A" 表示正确、"B" 表示错误）、trapNote。';
+const QUIZ_JSON = '每道题 JSON 字段：conceptIndex（考点序号，从0起）、sourceFact（15-35字核对课件关键事实/公式/条件）、type（优先"single"，每批最多1道"boolean"）、difficulty（"基础"|"进阶"|"期末真题"）、question（15-55字清晰题干）、options（单选4个≤28字纯选项且无A./B.前缀；判断固定["正确","错误"]）、explanation（30-75字精准推导结论）、correctOption（与正确选项原文完全一致）、answerLetter（"A"|"B"|"C"|"D"，判断A正确/B错误）、trapNote（12-30字一句避坑点）。';
 const FLASHCARD_JSON = '每张卡必须包含 conceptIndex（从 0 开始）、tag（2-4字标签）、front、back，可选 mnemonic 和 pitfall。';
 
 const QUIZ_ANGLE_SETS = [
-  '定量计算/数值换算、具体芯片引脚与高低电平有效逻辑、两种工作模式的核心对比',
-  '具体硬件接口/端口地址与时序步骤、软件控制流程/抗干扰算法、隐蔽考场易错边界条件',
-  '核心原理深度辨析、具体参数规格选型（位数/速率/误差/参考电压）、实战案例应用分析',
+  '核心定义与定理适用条件、公式定量计算与直接应用、易混概念辨析',
+  '典型边界条件与反例判断、关键推导/流程步骤、两种方法或工作模式的对比选型',
+  '具体参数/规格与底层机制、综合场景实战应用、期末高频易错陷阱排雷',
 ];
+
+/**
+ * Extracts completed top-level `{...}` JSON objects from a partially streamed
+ * `{"quizzes": [...]}` (or bare `[...]`) payload so questions can appear live.
+ */
+function extractCompletedArrayObjects(accumulatedText: string): unknown[] {
+  const cleaned = stripThinkTags(accumulatedText);
+  if (!cleaned) return [];
+
+  // Locate the opening `[` of `"quizzes": [` or a top-level array `[`
+  let arrayStart = -1;
+  const keyMatch = /"(?:quizzes|questions|items|data)"\s*:\s*\[/iu.exec(cleaned);
+  if (keyMatch) {
+    arrayStart = keyMatch.index + keyMatch[0].length - 1;
+  } else {
+    const firstBracket = cleaned.indexOf('[');
+    const firstBrace = cleaned.indexOf('{');
+    if (firstBracket >= 0 && (firstBrace < 0 || firstBracket < firstBrace)) {
+      arrayStart = firstBracket;
+    }
+  }
+  if (arrayStart < 0) return [];
+
+  const results: unknown[] = [];
+  let inString = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let objStart = -1;
+
+  for (let i = arrayStart + 1; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (braceDepth === 0 && bracketDepth === 0) {
+        objStart = i;
+      }
+      braceDepth++;
+    } else if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth--;
+        if (braceDepth === 0 && bracketDepth === 0 && objStart >= 0) {
+          const slice = cleaned.slice(objStart, i + 1);
+          const parsed = parseJson(slice) ?? parseJson(repairJsonText(slice));
+          if (parsed !== null) results.push(parsed);
+          objStart = -1;
+        }
+      }
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']') {
+      if (bracketDepth > 0) {
+        bracketDepth--;
+      } else if (braceDepth === 0) {
+        break; // Reached closing `]` of target array
+      }
+    }
+  }
+
+  return results;
+}
 
 export async function generateMoreQuizzes(params: {
   course: Course;
   focusConceptId?: string;
   count?: number;
   config: AIConfig;
+  onQuestionReady?: (question: QuizQuestion, progress: { generated: number; target: number }) => void;
   onStatus?: (info: { usedOnlineAI: boolean; error?: string }) => void;
 }): Promise<QuizQuestion[]> {
-  const { course, focusConceptId, count = 5, config, onStatus } = params;
+  const { course, focusConceptId, count = 5, config, onQuestionReady, onStatus } = params;
   if (!Number.isFinite(count) || count < 1) return [];
   const targetCount = Math.min(Math.max(Math.floor(count), 5), 10);
   const concepts = rankConcepts(course, focusConceptId, course.quizzes);
@@ -1518,72 +1749,206 @@ export async function generateMoreQuizzes(params: {
 
   if (isOnlineAIReady(config)) {
     const collected: QuizQuestion[] = [];
+    const rejectedCandidates: QuizQuestion[] = [];
+    const dedupPool: QuizQuestion[] = [...course.quizzes];
+    const commonTokens = collectCommonCourseTokens(course.quizzes, course.title);
     const baseRound = Math.floor(course.quizzes.length / targetCount);
+    const normalizedBaseUrl = config.baseUrl.trim();
+    const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(normalizedBaseUrl);
+
     const systemPrompt =
-      '你是经验丰富的中国高校期末命题教授。请严格只输出一个合法 JSON 对象 {"quizzes": [...]}（不要任何额外解释，JSON 字符串不要含未转义反斜杠）。所有题目必须紧扣课件中的具体技术细节、参数、公式、引脚/时序/代码逻辑，绝不重复已出题干或换皮重考同一考点。';
+      '你是高校期末命题教授。严格只输出单个合法 JSON 对象 {"quizzes":[...]}（无额外说明，LaTeX反斜杠双写或规范转义）。题目精炼准确、紧扣课件细节、严禁重复已出题干。';
 
     let lastError: string | undefined;
     let totalRawReceived = 0;
-    let consecutiveErrors = 0;
 
-    // Up to 3 passes with generous buffer so we reliably deliver all 5 unique questions
-    for (let pass = 0; pass < 3 && collected.length < targetCount; pass++) {
-      const remaining = targetCount - collected.length;
-      const requestCount = Math.min(remaining + 3, 9);
-      const roundIdx = baseRound + pass;
-      const angleFocus = QUIZ_ANGLE_SETS[roundIdx % QUIZ_ANGLE_SETS.length];
-      const detailedMaterial = buildDetailedCourseMaterial(course, concepts.slice(0, 4), roundIdx, 6_000);
-      const allExisting = [...collected, ...course.quizzes];
-      const existingList = allExisting
-        .map((q, idx) => `${idx + 1}. ${excerpt(q.question, 72)}〔${excerpt(q.options[q.correctIndex] ?? '', 28)}〕`)
+    const tryAcceptQuiz = (candidate: QuizQuestion | undefined, relaxed = false): boolean => {
+      if (!candidate || collected.length >= targetCount) return false;
+      if (isDuplicateQuiz(candidate, dedupPool, commonTokens, relaxed)) {
+        if (!relaxed) rejectedCandidates.push(candidate);
+        return false;
+      }
+      collected.push(candidate);
+      dedupPool.push(candidate);
+      try {
+        onQuestionReady?.(candidate, { generated: collected.length, target: targetCount });
+      } catch {
+        // Ignore UI callback errors
+      }
+      return true;
+    };
+
+    const runSingleBatch = async (opts: {
+      askCount: number;
+      batchConcepts: ConceptNode[];
+      roundIdx: number;
+      temperature: number;
+    }): Promise<void> => {
+      if (collected.length >= targetCount) return;
+      const angleFocus = QUIZ_ANGLE_SETS[opts.roundIdx % QUIZ_ANGLE_SETS.length];
+      const detailedMaterial = buildDetailedCourseMaterial(course, opts.batchConcepts, opts.roundIdx, 2_800);
+      const recentExisting = dedupPool
+        .filter((q) => !isOfflineBoilerplateQuiz(q))
+        .slice(0, 22)
+        .map((q, idx) => `${idx + 1}.${excerpt(q.question, 42)}〔${excerpt(q.options[q.correctIndex] ?? '', 16)}〕`)
         .join('\n');
 
-      const userPrompt = `请基于以下《${course.title}》的**详细课件资料**，一次性新出 **${requestCount} 道**高质量、彼此独立、绝不重复的大学期末自测题（请严格输出满 ${requestCount} 道，不要少于 ${requestCount} 道）。
+      const userPrompt = `基于《${course.title}》课件，新出 ${opts.askCount} 道不重复的期末自测题（请精炼作答，确保高准确度与生成速度）。
+命题侧重：${angleFocus}。
+要求：
+1. 紧扣下方课件的具体公式、条件、参数、机制或对比细节，禁止泛泛而谈。
+2. 事实零错误：先写 brief sourceFact 核对原课件事实与方向/条件，严禁把符号正负、增减方向、定理条件或判断正误搞反；每批最多 1 道判断题。
+3. 严禁与【已有题库】重复或同义改写。
+4. 只输出 JSON 对象 {"quizzes":[...]}，${QUIZ_JSON}
 
-【本轮重点命题维度】
-优先围绕：${angleFocus}。
+【考点列表（conceptIndex 对应）】
+${opts.batchConcepts.map((c, idx) => `${idx}. ${c.title}：${excerpt(c.summary, 68)}`).join('\n')}
 
-【命题硬性规范】
-1. 必须深入挖掘下方「详细课件资料」中的**具体知识点细节**（例如具体指标定义、计算公式、芯片引脚电平/触发沿、地址译码、工作方式差异、抗干扰算法、程序执行顺序、定理适用条件等），不要只浮在章节标题上泛泛提问！
-2. **事实零错误（最重要）**：每道题必须先填 \`sourceFact\` 核对课件原文事实，**严禁把增减方向（加1/减1、向上/向下生长）、高低电平、地址范围或不同芯片架构（如 x86 与 80C51）搞反**！以四选一单选题（\`single\`）为主，每批最多 1 道判断题，且判断题禁止写出“前半句对、后半句错”却标成“正确”的自相矛盾题干！
-3. 4 个干扰项要有迷惑性且专业合理，禁止出现“无视条件”“只记标题”等敷衍选项。
-4. **严格去重**：下方列出了本题库已有的 ${allExisting.length} 道题目，**严禁重复、改写、同义替换或重复考察同一具体细节点**！必须挑选尚未考过的细节命题。
-5. 严格输出 JSON 对象 {"quizzes": [...]}，${QUIZ_JSON}
-
-【可用考点列表（用 conceptIndex 对应）】
-${concepts.map((c, idx) => `${idx}. ${c.title}（${excerpt(c.summary, 100)}）`).join('\n')}
-
-【详细课件资料】
+【课件核心资料】
 ${detailedMaterial}
 
-【已有题库（绝对禁止重复或改写以下任何一题）】
-${excerpt(existingList || '暂无', 5_500)}`;
+【已有题库（禁止重复）】
+${excerpt(recentExisting || '暂无', 1_300)}`;
+
+      const messages: CompletionMessage[] = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ];
+      const maxTokens = Math.min(3_200, Math.max(1_300, opts.askCount * 420));
+      const streamAbort = new AbortController();
+      let streamedRawSeen = 0;
+      let batchAccepted = 0;
+
+      const processStreamText = (accumulated: string) => {
+        const objects = extractCompletedArrayObjects(accumulated);
+        if (objects.length <= streamedRawSeen) return;
+        for (let idx = streamedRawSeen; idx < objects.length; idx++) {
+          totalRawReceived++;
+          const q = modelQuiz(objects[idx], opts.batchConcepts, idx, false);
+          if (tryAcceptQuiz(q)) {
+            batchAccepted++;
+          }
+          if (collected.length >= targetCount) {
+            streamAbort.abort();
+            break;
+          }
+        }
+        streamedRawSeen = objects.length;
+      };
 
       try {
-        if (pass > 0) await sleep(700);
         const { content } = await requestCompletionWithMeta(
           config,
-          [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          undefined,
-          { timeoutMs: 65_000, maxTokens: 4_800, jsonMode: true, temperature: pass === 0 ? 0.38 : 0.5 },
+          messages,
+          processStreamText,
+          {
+            timeoutMs: isZhipu ? 58_000 : 50_000,
+            stallTimeoutMs: isZhipu ? 20_000 : 22_000,
+            maxTokens,
+            jsonMode: false,
+            temperature: opts.temperature,
+            disableThinking: true,
+            externalSignal: streamAbort.signal,
+          },
         );
-        consecutiveErrors = 0;
-        const parsed = extractModelJson(content);
-        const rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
-        totalRawReceived += rawItems.length;
-        const batchOneBased = detectOneBasedQuizBatch(rawItems);
-        const online = rawItems.map((item, idx) => modelQuiz(item, concepts, idx, batchOneBased));
-        const fresh = uniqueQuizzes(online, allExisting, remaining);
-        collected.push(...fresh);
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : '在线 AI 出题请求失败';
-        consecutiveErrors++;
-        if (consecutiveErrors >= 2 || collected.length === 0) {
-          break;
+        // Final sweep on full payload (catches 1-based index batches or trailing object)
+        if (collected.length < targetCount) {
+          const parsed = extractModelJson(content);
+          const rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
+          if (rawItems.length > streamedRawSeen) {
+            totalRawReceived += rawItems.length - streamedRawSeen;
+          }
+          const batchOneBased = detectOneBasedQuizBatch(rawItems);
+          for (let idx = 0; idx < rawItems.length && collected.length < targetCount; idx++) {
+            const q = modelQuiz(rawItems[idx], opts.batchConcepts, idx, batchOneBased);
+            if (tryAcceptQuiz(q)) batchAccepted++;
+          }
         }
+      } catch (err) {
+        if ((err as { isExternalAbort?: boolean })?.isExternalAbort) {
+          return;
+        }
+        // If SSE streaming failed before producing anything (e.g., proxy doesn't support SSE), retry once non-streaming
+        const msg = err instanceof Error ? err.message : '在线 AI 出题请求失败';
+        const isStreamCompatErr = /流式响应格式有误|未返回有效的流式正文/u.test(msg);
+        if (batchAccepted === 0 && isStreamCompatErr) {
+          try {
+            const { content } = await requestCompletionWithMeta(config, messages, undefined, {
+              timeoutMs: 48_000,
+              maxTokens,
+              jsonMode: true,
+              temperature: opts.temperature,
+              disableThinking: true,
+            });
+            const parsed = extractModelJson(content);
+            const rawItems = extractArrayFromPayload(parsed, ['quizzes', 'questions', 'items', 'data']);
+            totalRawReceived += rawItems.length;
+            const batchOneBased = detectOneBasedQuizBatch(rawItems);
+            for (let idx = 0; idx < rawItems.length && collected.length < targetCount; idx++) {
+              tryAcceptQuiz(modelQuiz(rawItems[idx], opts.batchConcepts, idx, batchOneBased));
+            }
+            return;
+          } catch (fallbackErr) {
+            lastError = fallbackErr instanceof Error ? fallbackErr.message : msg;
+            return;
+          }
+        }
+        lastError = msg;
+      }
+    };
+
+    // Fast path:
+    // - Non-Zhipu endpoints handle 2 concurrent streams smoothly -> split 3 + 2 in parallel (~2x faster!)
+    // - Zhipu free pool enforces strict concurrency -> 1 streamlined streamed call with fast stall-failover
+    if (!isZhipu && targetCount >= 4) {
+      const firstHalf = Math.ceil(targetCount / 2); // e.g. 3
+      const secondHalf = targetCount - firstHalf;   // e.g. 2
+      const halfConceptsA = concepts.slice(0, Math.min(3, concepts.length));
+      const rotated = concepts.length > 2 ? [...concepts.slice(2), ...concepts.slice(0, 2)] : concepts;
+      const halfConceptsB = rotated.slice(0, Math.min(3, rotated.length));
+
+      await Promise.all([
+        runSingleBatch({
+          askCount: firstHalf,
+          batchConcepts: halfConceptsA,
+          roundIdx: baseRound,
+          temperature: 0.35,
+        }),
+        runSingleBatch({
+          askCount: secondHalf + 1,
+          batchConcepts: halfConceptsB,
+          roundIdx: baseRound + 1,
+          temperature: 0.48,
+        }),
+      ]);
+    } else {
+      const spare = course.quizzes.length >= 10 ? 1 : 0;
+      await runSingleBatch({
+        askCount: Math.min(targetCount + spare, 6),
+        batchConcepts: concepts.slice(0, Math.min(4, concepts.length)),
+        roundIdx: baseRound,
+        temperature: 0.38,
+      });
+    }
+
+    // At most 1 quick top-up call if dedup left us slightly short of targetCount
+    if (collected.length > 0 && collected.length < targetCount) {
+      const remaining = targetCount - collected.length;
+      if (isZhipu) await sleep(350);
+      await runSingleBatch({
+        askCount: Math.min(remaining + 1, 4),
+        batchConcepts: concepts.slice(0, Math.min(4, concepts.length)),
+        roundIdx: baseRound + 2,
+        temperature: 0.52,
+      });
+    }
+
+    // Safety net: if strict similarity filtered valid fresh questions on a narrow single-topic slide,
+    // recover non-exact-duplicate candidates so the user is never stuck with 0 questions.
+    if (collected.length < targetCount && rejectedCandidates.length > 0) {
+      for (const candidate of rejectedCandidates) {
+        if (collected.length >= targetCount) break;
+        tryAcceptQuiz(candidate, true);
       }
     }
 
@@ -1603,7 +1968,7 @@ ${excerpt(existingList || '暂无', 5_500)}`;
   }
 
   const offline = interleave(concepts.map((concept) => offlineQuizOptions(concept, course)));
-  const uniqueOff = uniqueQuizzes(offline, course.quizzes, targetCount);
+  const uniqueOff = uniqueQuizzes(offline, course.quizzes, targetCount, course.title);
   onStatus?.({
     usedOnlineAI: false,
     error: uniqueOff.length === 0 ? '离线题库已全部出完，接入在线 AI 可基于课件细节持续出新题！' : undefined,
@@ -1937,40 +2302,36 @@ export async function generateMoreFlashcards(params: {
 
   if (isOnlineAIReady(config)) {
     const roundIdx = Math.floor(course.flashcards.length / count);
-    const detailedMaterial = buildDetailedCourseMaterial(course, concepts.slice(0, 3), roundIdx, 5_500);
+    const detailedMaterial = buildDetailedCourseMaterial(course, concepts.slice(0, 3), roundIdx, 2_800);
     const existingFronts = course.flashcards
-      .map((c, idx) => `${idx + 1}. ${c.front}`)
+      .slice(0, 20)
+      .map((c, idx) => `${idx + 1}. ${excerpt(c.front, 45)}`)
       .join('\n');
 
     const systemPrompt =
-      '你是经验丰富的中国高校期末复习助教。请严格只输出一个合法 JSON 对象 {"flashcards": [...]}（不要额外文字，JSON 字符串不要含未转义反斜杠）。每张卡聚焦课件里的具体高价值细节，绝不重复已有卡面。';
-    const userPrompt = `请基于以下《${course.title}》的**详细课件资料**，生成 ${count + 1} 张全新的考前 3D 记忆闪卡。
+      '你是高校期末复习助教。严格只输出单个合法 JSON 对象 {"flashcards":[...]}（无额外说明，LaTeX反斜杠规范转义）。每张卡精炼准确、绝不重复已有卡面。';
+    const userPrompt = `基于《${course.title}》课件，生成 ${count + 1} 张全新的考前 3D 记忆闪卡。
 要求：
-1. 紧扣课件中的具体细节（引脚、参数、公式、工作方式对比、程序流程、易错条件），一卡一个精准知识点。
+1. 紧扣课件里的具体公式、参数、条件、对比或易错点，一卡一核心，每卡 back 控制在 35-95 字。
 2. 严禁与下方已有卡面重复或换皮改写。
-3. 严格输出 JSON 对象 {"flashcards": [...]}，${FLASHCARD_JSON}
+3. 只输出 JSON 对象 {"flashcards":[...]}，${FLASHCARD_JSON}
 
-【可用考点列表（用 conceptIndex 对应）】
+【考点列表（conceptIndex 对应）】
 ${concepts.map((c, idx) => `${idx}. ${c.title}`).join('\n')}
 
-【详细课件资料】
+【课件核心资料】
 ${detailedMaterial}
 
 【已有闪卡正面（禁止重复）】
-${excerpt(existingFronts || '暂无', 3_000)}`;
+${excerpt(existingFronts || '暂无', 1_200)}`;
 
     try {
-      const { content } = await requestCompletionWithMeta(
-        config,
-        [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        undefined,
-        { timeoutMs: 50_000, maxTokens: 2_800, jsonMode: true, temperature: 0.7 },
-      );
-      const parsed = extractModelJson(content);
-      const rawItems = extractArrayFromPayload(parsed, ['flashcards', 'cards', 'items', 'data']);
+      const res = await askForJsonStrict(config, systemPrompt, userPrompt, 1_900, 0.55);
+      if (res.data === null) {
+        onStatus?.({ usedOnlineAI: false, error: res.error || '在线 AI 生成闪卡失败' });
+        return [];
+      }
+      const rawItems = extractArrayFromPayload(res.data, ['flashcards', 'cards', 'items', 'data']);
       const online = rawItems.map((item, idx) => modelFlashcard(item, concepts, idx));
       const uniqueOnline = uniqueFlashcards(online, course.flashcards, count);
       if (uniqueOnline.length > 0) {
@@ -2012,20 +2373,31 @@ async function askForJsonStrict(
   config: AIConfig,
   systemPrompt: string,
   userPrompt: string,
-  maxTokens = 3600,
+  maxTokens = 3200,
+  temperature = 0.25,
 ): Promise<{ data: unknown; error?: string; usedModel?: string }> {
   if (!isOnlineAIReady(config)) {
     return { data: null, error: '尚未配置在线 AI 模型' };
   }
+  const messages: CompletionMessage[] = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ];
+  const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(config.baseUrl.trim());
   try {
+    // Use SSE streaming + stall watchdog so live responses never idle-timeout and stuck free nodes failover in ~22s
     const { content, usedModel } = await requestCompletionWithMeta(
       config,
-      [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      undefined,
-      { timeoutMs: 65_000, maxTokens, jsonMode: true, temperature: 0.25 },
+      messages,
+      () => undefined,
+      {
+        timeoutMs: isZhipu ? 72_000 : 62_000,
+        stallTimeoutMs: isZhipu ? 22_000 : 24_000,
+        maxTokens,
+        jsonMode: false,
+        temperature,
+        disableThinking: true,
+      },
     );
     const parsed = extractModelJson(content);
     if (parsed === null) {
@@ -2034,6 +2406,26 @@ async function askForJsonStrict(
     return { data: parsed, usedModel };
   } catch (err) {
     const msg = err instanceof Error ? err.message : '在线 AI 请求失败';
+    if (/流式响应格式有误|未返回有效的流式正文/u.test(msg)) {
+      try {
+        const { content, usedModel } = await requestCompletionWithMeta(
+          config,
+          messages,
+          undefined,
+          {
+            timeoutMs: 60_000,
+            maxTokens,
+            jsonMode: true,
+            temperature,
+            disableThinking: true,
+          },
+        );
+        const parsed = extractModelJson(content);
+        if (parsed !== null) return { data: parsed, usedModel };
+      } catch (retryErr) {
+        return { data: null, error: retryErr instanceof Error ? retryErr.message : msg };
+      }
+    }
     return { data: null, error: msg };
   }
 }
@@ -2050,7 +2442,9 @@ export async function enrichCourseWithAI(params: {
     return { course: baseline, aiEnriched: false };
   }
 
-  const digest = prepareCourseDigestForAI(params.rawText, 8_200);
+  const isZhipu =
+    params.config.provider === 'zhipu' || /bigmodel\.cn/iu.test(params.config.baseUrl.trim());
+  const digest = prepareCourseDigestForAI(params.rawText, 6_400);
   if (digest.length < 40) {
     return {
       course: { ...baseline, lastEnrichError: '课件可提取正文过少，无法进行深度 AI 提炼' },
@@ -2062,39 +2456,38 @@ export async function enrichCourseWithAI(params: {
   // Stage 1: Extract crisp, complete left-panel syllabus sections ("原课件对照")
   params.onProgress?.('第 1/3 步：AI 正在通读全课件，提炼左侧「原课件对照」专题框架…');
   const stage1System =
-    '你是经验丰富的中国高校理工科/工科期末命题教授。请严格只输出一个合法 JSON 对象（不要任何解释性文字或 Markdown 之外的文本）。JSON 字符串中不要出现未转义的反斜杠，所有内容使用精准专业的简体中文。';
+    '你是经验丰富的中国高校理工科期末命题教授。严格只输出单个合法 JSON 对象（不要额外说明文字，JSON 字符串不要含未转义反斜杠），所有内容精炼专业、紧扣课件原意。';
 
-  const buildStage1Prompt = (sourceDigest: string) => `请通读以下《${baseline.title}》的完整课件精华，为大学生提炼一份**覆盖全课件前、中、后全部核心专题**的左侧「原课件对照」精炼大纲。
+  const buildStage1Prompt = (sourceDigest: string) => `通读以下《${baseline.title}》课件精华，提炼一份覆盖全课件前、中、后核心专题的左侧「原课件对照」大纲。
 
 【严格要求】
-1. 首先识别课件所属学科（如单片机/嵌入式硬件接口与C51编程、数电/模电、高数、大物等），全程使用该学科真实准确的工程/学术语言，严禁空洞套话！
-2. 绝对不要把封面标题、章节页码（如“第七章”）、老师姓名、邮箱或零碎代码符号当成专题！
-3. 严格输出以下 JSON 对象：
+1. 识别所属学科并使用该学科准确的专业语言，不要把封面标题、页码、老师姓名或零碎符号当成专题。
+2. 输出单个 JSON 对象：
 {
   "subtitle": "凝练副标题，概括核心专题（12-26字）",
-  "examHint": "具体期末考情提示，指出最容易考的题型与核心重点（20-45字）",
+  "examHint": "具体期末考情提示，指出高频题型与核心重点（20-42字）",
   "sections": [
     {
-      "title": "语义清晰的专题讲次名（如：CPU核心寄存器、时钟时序与复位电路）",
-      "tag": "第 1 讲 · 定位（如：核心原理/硬件引脚/接口应用/编程实战）",
-      "summary": "1-2句凝练概括本讲知识主线",
+      "title": "语义清晰的专题讲次名",
+      "tag": "第 1 讲 · 定位（如：核心原理/结构参数/方法应用/实战易错）",
+      "summary": "1-2句凝练概括本讲主线",
       "blocks": [
-        { "type": "text|formula|tip|example", "title": "精炼小标题", "content": "紧凑专业干货（含芯片/寄存器/引脚/地址/公式/关键数据，90-180字）" }
+        { "type": "text|formula|tip|example", "title": "精炼小标题", "content": "高密度专业干货（含关键定义/公式/参数/机制，70-140字）" }
       ]
     }
   ]
 }
-数量要求：sections 为 **4 个**（若课件内容极多可为 5 个），覆盖整份课件全部重点板块，每个 section 含 **2–3 个**干货 blocks。
+数量要求：sections 为 **4 个**（内容极多可为 5 个），每个 section 含 **2–3 个**干货 blocks。
 
 【课件精华内容】
 ${sourceDigest}`;
 
-  let stage1 = await askForJsonStrict(params.config, stage1System, buildStage1Prompt(digest), 3600);
+  let stage1 = await askForJsonStrict(params.config, stage1System, buildStage1Prompt(digest), 2_800);
   if (!isRecord(stage1.data) && !/拒绝了访问|余额不足|1113/u.test(stage1.error ?? '')) {
     params.onProgress?.('第 1/3 步：首次响应波动，正在精简重试提炼专题框架…');
-    await sleep(1500);
-    const compactDigest = prepareCourseDigestForAI(params.rawText, 5_800);
-    stage1 = await askForJsonStrict(params.config, stage1System, buildStage1Prompt(compactDigest), 3600);
+    await sleep(600);
+    const compactDigest = prepareCourseDigestForAI(params.rawText, 4_400);
+    stage1 = await askForJsonStrict(params.config, stage1System, buildStage1Prompt(compactDigest), 2_600);
   }
 
   if (!isRecord(stage1.data)) {
@@ -2150,19 +2543,20 @@ ${sourceDigest}`;
 
   const finalSections = aiSections.length >= 2 ? aiSections : baseline.sections.slice(0, 5);
 
-  // Stage 2: Expand EVERY left-panel section 1-to-1 into a deep, thorough right-panel ConceptNode (batched 2 sections/call so ZERO truncation!)
-  const aiConcepts: ConceptNode[] = [];
-  const stage2DetailDigest = prepareCourseDigestForAI(params.rawText, 6_000);
+  // Stage 2: Expand EVERY left-panel section 1-to-1 into a thorough right-panel ConceptNode
+  // - Non-Zhipu: run batches in parallel (~2x faster!)
+  // - Zhipu free pool: run sequentially to avoid concurrent 429s
+  const stage2DetailDigest = prepareCourseDigestForAI(params.rawText, 4_600);
   const batchSize = 2;
-
+  const stage2Batches: Array<{ start: number; batchSections: CourseSection[] }> = [];
   for (let start = 0; start < finalSections.length; start += batchSize) {
-    const batchSections = finalSections.slice(start, start + batchSize);
-    const endNum = start + batchSections.length;
-    params.onProgress?.(
-      `第 2/3 步：正在将第 ${start + 1}${endNum > start + 1 ? `–${endNum}` : ''} 讲展开为右侧详细精讲版（共 ${finalSections.length} 讲）…`,
-    );
-    await sleep(600);
+    stage2Batches.push({ start, batchSections: finalSections.slice(start, start + batchSize) });
+  }
 
+  const expandStage2Batch = async (
+    start: number,
+    batchSections: CourseSection[],
+  ): Promise<ConceptNode[]> => {
     const sectionBriefs = batchSections.map((sec, localIdx) => ({
       sectionIndex: start + localIdx,
       order: sec.order,
@@ -2171,52 +2565,48 @@ ${sourceDigest}`;
       outlineBlocks: sec.blocks.map((b) => `${b.title ? `【${b.title}】` : ''}${b.content}`),
     }));
 
-    const expandBatchPrompt = `请为以下《${baseline.title}》左侧「原课件对照」中的这 ${batchSections.length} 讲，**逐讲 1 对 1 生成右侧「详细展开精讲版」**！
+    const expandBatchPrompt = `为《${baseline.title}》左侧这 ${batchSections.length} 讲，逐讲 1 对 1 生成右侧「详细精讲版」概念卡。
 
-【核心定位：右侧 = 左侧原课件对照的深度详细版】
-1. 左侧每 1 讲（共 ${batchSections.length} 讲，sectionIndex 分别为 ${batchSections.map((_, i) => start + i).join('、')}）**必须严格对应输出 1 个完整的 concept 对象**，不得遗漏任何一讲！
-2. 右侧的讲解必须比左侧原课件摘要**更详尽、更拆得开、更适合期末零基础自学**：
-   - summary（80–150字）：把本讲主线与核心组成/指标/结论展开讲清楚（可用 \\n 分点）。
-   - prerequisites（**每讲必须输出 3 张详尽基石卡**）：分别对应展开本讲里的每一个核心子模块/寄存器/引脚/公式/流程！每张卡的 explanation **必须达到 100–180 字**，用「1. 核心定义与规格 2. 工作原理/各位或各引脚含义 3. 典型考法或小例子」的分点写法（\\n 换行），严禁写十几个字的敷衍短句！
-   - formula：仅放纯数学/定量公式（如 T_{cy} = 12 T_{osc} = 12 / f_{osc}），不要把中文汉字混在公式里，没有定量公式则留空字符串；若有公式请同时填写 formulaBreakdown。
-3. 严格输出单个 JSON 对象：
+【要求】
+1. 左侧每讲（sectionIndex：${batchSections.map((_, i) => start + i).join('、')}）必须严格对应输出 1 个 concept 对象。
+2. 每讲输出 3 张高密度前置基石卡（prerequisites），每张卡 explanation 控制在 75-135 字，用「1. 核心定义/规格 2. 工作机制/条件 3. 典型应用或小例子」分点（\\n 换行），干货紧凑不废话。
+3. formula 仅放纯定量公式（无中文，没有留空字符串）；有公式再填 formulaBreakdown。
+4. 只输出单个 JSON 对象：
 {
   "concepts": [
     {
       "sectionIndex": ${start},
-      "title": "精准对应本讲的核心考点名（4-20字）",
+      "title": "精准核心考点名（4-20字）",
       "importance": "必考压轴|高频核心|易错细节",
-      "summary": "80-150字详实核心要点精讲（展开左侧本讲内容，可用 \\n 分点）",
-      "formula": "纯定量公式（无中文，没有则留空字符串）",
-      "formulaBreakdown": [
-        { "symbol": "符号", "meaning": "具体含义与单位/常见取值" }
-      ],
-      "intuition": "30-60字接地气的工程/生活类比",
-      "examTrap": "50-110字，结合本讲具体细节列出 2 条期末高频扣分坑",
+      "summary": "65-120字核心精讲（可用 \\n 分点）",
+      "formula": "纯定量公式（没有则留空）",
+      "formulaBreakdown": [{ "symbol": "符号", "meaning": "含义与单位" }],
+      "intuition": "25-50字形象类比",
+      "examTrap": "40-85字，列出 2 条期末高频扣分坑",
       "prerequisites": [
         {
-          "title": "本讲第1个核心子模块详解（4-18字）",
-          "analogy": "20-45字形象类比",
-          "explanation": "100-180字超详细分点精讲（含具体位数/地址/引脚电平/标志位含义/步骤或计算例子）",
-          "formula": "可选纯定量公式，没有则留空字符串",
-          "bridgeToParent": "35-65字，说明掌握它如何直接解出本讲期末大题/选择题"
+          "title": "关键子模块名（4-18字）",
+          "analogy": "18-40字类比",
+          "explanation": "75-135字分点干货（具体参数/条件/步骤/例子）",
+          "formula": "可选纯公式，没有留空",
+          "bridgeToParent": "28-55字，说明掌握它如何直接解本讲考题"
         }
       ]
     }
   ]
 }
 
-【本批需要详细展开的左侧讲次（必须全部覆盖）】
-${JSON.stringify(sectionBriefs, null, 2)}
+【本批左侧讲次】
+${JSON.stringify(sectionBriefs)}
 
-【原课件补充原文参考】
-${excerpt(stage2DetailDigest, 3_600)}`;
+【原课件补充参考】
+${excerpt(stage2DetailDigest, 2_400)}`;
 
-    const batchRes = await askForJsonStrict(params.config, stage1System, expandBatchPrompt, 3600);
+    const batchRes = await askForJsonStrict(params.config, stage1System, expandBatchPrompt, 3_000);
     const rawBatchConcepts =
       isRecord(batchRes.data) && Array.isArray(batchRes.data.concepts) ? batchRes.data.concepts : [];
+    const batchOut: ConceptNode[] = [];
 
-    // Match each section in this batch 1-to-1 so NO section is ever dropped
     for (let localIdx = 0; localIdx < batchSections.length; localIdx++) {
       const globalIdx = start + localIdx;
       const section = batchSections[localIdx];
@@ -2258,7 +2648,6 @@ ${excerpt(stage2DetailDigest, 3_600)}`;
               .slice(0, 6)
           : undefined;
 
-        // If AI returned fewer than 2 prereqs for this section, supplement from the section's own blocks
         const finalPrereqs =
           prerequisites.length >= 2
             ? prerequisites
@@ -2278,7 +2667,7 @@ ${excerpt(stage2DetailDigest, 3_600)}`;
                   })),
               ];
 
-        aiConcepts.push({
+        batchOut.push({
           id: conceptId,
           sectionId: section.id,
           title,
@@ -2302,15 +2691,14 @@ ${excerpt(stage2DetailDigest, 3_600)}`;
           ],
         });
       } else {
-        // Fallback: turn this section's blocks directly into detailed prerequisite cards so NO lecture is ever missing
-        aiConcepts.push({
+        batchOut.push({
           id: conceptId,
           sectionId: section.id,
           title: section.title,
           importance: globalIdx < 2 ? '必考压轴' : '高频核心',
           summary: section.summary,
           intuition: section.summary,
-          examTrap: `重点核对《${section.title}》中的关键参数、引脚/符号定义与工作条件。`,
+          examTrap: `重点核对《${section.title}》中的关键参数、符号定义与工作条件。`,
           mastery: 'weak',
           prerequisites: section.blocks.slice(0, 3).map((b, bIdx) => ({
             id: makeId('prereq'),
@@ -2324,6 +2712,29 @@ ${excerpt(stage2DetailDigest, 3_600)}`;
         });
       }
     }
+    return batchOut;
+  };
+
+  let aiConcepts: ConceptNode[] = [];
+  if (!isZhipu && stage2Batches.length > 1) {
+    params.onProgress?.(
+      `第 2/3 步：正在并行展开全部 ${finalSections.length} 讲的右侧详细精讲版…`,
+    );
+    const batchResults = await Promise.all(
+      stage2Batches.map(({ start, batchSections }) => expandStage2Batch(start, batchSections)),
+    );
+    aiConcepts = batchResults.flat();
+  } else {
+    for (let idx = 0; idx < stage2Batches.length; idx++) {
+      const { start, batchSections } = stage2Batches[idx];
+      const endNum = start + batchSections.length;
+      params.onProgress?.(
+        `第 2/3 步：正在展开第 ${start + 1}${endNum > start + 1 ? `–${endNum}` : ''} 讲右侧精讲版（共 ${finalSections.length} 讲）…`,
+      );
+      if (idx > 0) await sleep(200);
+      const batchOut = await expandStage2Batch(start, batchSections);
+      aiConcepts.push(...batchOut);
+    }
   }
 
   if (aiConcepts.length === 0) {
@@ -2335,73 +2746,74 @@ ${excerpt(stage2DetailDigest, 3_600)}`;
     };
   }
 
-  // Stage 3: High-quality exam-grade quizzes & active-recall flashcards covering ALL sections
-  params.onProgress?.(`第 3/3 步：已为全部 ${aiConcepts.length} 讲展开详细精讲，正在生成期末自测题与 3D 闪卡…`);
-  await sleep(700);
+  // Stage 3: Split quizzes and flashcards into TWO slim, fast calls so Stage 3 never times out or truncates!
   const conceptSummaryList = aiConcepts.map((c, idx) => ({
     conceptIndex: idx,
     title: c.title,
-    summary: c.summary,
+    summary: excerpt(c.summary, 90),
     formula: c.formula,
-    examTrap: c.examTrap,
+    examTrap: excerpt(c.examTrap, 65),
   }));
+  const stage3Material = excerpt(stage2DetailDigest, 2_600);
 
-  const stage3Prompt = `基于以下《${baseline.title}》的核心期末考点与**课件详细原文精华**，生成一套紧扣真实技术细节、彼此不重复的期末自测题和 3D 记忆闪卡。
-
-【严格要求】
-1. 绝对禁止出“下面哪一项最符合原文”“可以略过正文”这类毫无意义的元问题！每道题都必须结合下方课件里的**具体细节**（原理机制、芯片型号、引脚电平/触发沿、地址与工作模式对比、软件流程或具体参数公式计算）命题！
-2. **事实零错误**：每道题先填 \`sourceFact\` 核对课件原文事实，严禁把增减方向（如加1/减1、向上/向下生长）、高低电平或不同架构（如 x86 与 80C51）搞反！以四选一单选题为主，最多 1 道简单清晰的判断题，严禁半对半错的矛盾题干！
-3. 每道题和每张卡必须考察**不同的具体细节**，严禁多道题重复考同一个知识点！
-4. 必须严格返回单个合法 JSON 对象（字符串里不要出现未转义反斜杠）：
-{
-  "quizzes": [
-    {
-      "conceptIndex": 0,
-      "sourceFact": "先摘录课件中对应的客观事实/方向/数值",
-      "type": "single|boolean",
-      "difficulty": "基础|进阶|期末真题",
-      "question": "清晰具体的期末考题题干",
-      "options": ["纯选项文字1（不带A.前缀）", "纯选项文字2", "纯选项文字3", "纯选项文字4"],
-      "explanation": "严格依据 sourceFact 推导并明确写出最终结论",
-      "correctOption": "必须与 options 中正确答案那一项的文字完全一致",
-      "answerLetter": "A|B|C|D",
-      "trapNote": "这道题最容易掉进的考场坑"
-    }
-  ],
-  "flashcards": [
-    {
-      "conceptIndex": 0,
-      "tag": "2-4字标签（如：核心公式/模式对比/引脚时序/避坑）",
-      "front": "精准的主动回忆问题（适合考前自问）",
-      "back": "凝练清晰的答案要点",
-      "mnemonic": "一句朗朗上口的记忆口诀",
-      "pitfall": "一句考场避坑提醒"
-    }
-  ]
-}
-数量要求：quizzes 为 5–6 道（覆盖全部核心考点，判断题 options 固定为 ["正确", "错误"]），flashcards 为 6–8 张。
+  const stage3QuizPrompt = `基于《${baseline.title}》核心考点与课件精华，生成 **5 道**紧扣具体细节、彼此独立的期末自测题。
+要求：
+1. 紧扣具体公式、参数、条件、机制或对比细节，严禁泛泛空话与重复命题。
+2. 事实零错误：先填 15-35 字 sourceFact 核对原课件客观事实与正负/增减方向，每批最多 1 道判断题。
+3. 只输出单个合法 JSON 对象 {"quizzes":[...]}，${QUIZ_JSON}
 
 【核心考点列表】
-${JSON.stringify(conceptSummaryList, null, 2)}
+${JSON.stringify(conceptSummaryList)}
 
-【课件详细知识参考】
-${excerpt(stage2DetailDigest, 4_200)}`;
+【课件参考】
+${stage3Material}`;
 
-  const stage2 = await askForJsonStrict(params.config, stage1System, stage3Prompt, 3600);
+  const stage3CardPrompt = `基于《${baseline.title}》核心考点与课件精华，生成 **6 张**高价值考前 3D 主动回忆闪卡。
+要求：
+1. 一卡聚焦一个具体考点（公式/参数/对比/易错条件），back 精炼清晰（35-90字），彼此不重复。
+2. 只输出单个合法 JSON 对象 {"flashcards":[...]}，${FLASHCARD_JSON}
+
+【核心考点列表】
+${JSON.stringify(conceptSummaryList)}
+
+【课件参考】
+${stage3Material}`;
+
+  let quizRes: { data: unknown; error?: string };
+  let cardRes: { data: unknown; error?: string };
+
+  if (!isZhipu) {
+    params.onProgress?.(`第 3/3 步：正在并行生成期末自测题与 3D 记忆闪卡…`);
+    [quizRes, cardRes] = await Promise.all([
+      askForJsonStrict(params.config, stage1System, stage3QuizPrompt, 2_200, 0.35),
+      askForJsonStrict(params.config, stage1System, stage3CardPrompt, 1_800, 0.45),
+    ]);
+  } else {
+    params.onProgress?.(`第 3/3 步（1/2）：正在生成 5 道期末自测题…`);
+    await sleep(200);
+    quizRes = await askForJsonStrict(params.config, stage1System, stage3QuizPrompt, 2_200, 0.35);
+    params.onProgress?.(`第 3/3 步（2/2）：正在生成 6 张考前 3D 记忆闪卡…`);
+    await sleep(200);
+    cardRes = await askForJsonStrict(params.config, stage1System, stage3CardPrompt, 1_800, 0.45);
+  }
+
   const aiQuizzes: QuizQuestion[] = [];
   const aiFlashcards: Flashcard[] = [];
+  const titleCommonTokens = collectCommonCourseTokens([], baseline.title);
 
-  if (isRecord(stage2.data)) {
-    const rawQuizzes = Array.isArray(stage2.data.quizzes) ? stage2.data.quizzes : [];
+  if (isRecord(quizRes.data) || Array.isArray(quizRes.data)) {
+    const rawQuizzes = extractArrayFromPayload(quizRes.data, ['quizzes', 'questions', 'items', 'data']);
     const batchOneBased = detectOneBasedQuizBatch(rawQuizzes);
     for (const [idx, item] of rawQuizzes.entries()) {
       const candidate = modelQuiz(item, aiConcepts, idx, batchOneBased);
-      if (candidate && !isDuplicateQuiz(candidate, aiQuizzes)) {
+      if (candidate && !isDuplicateQuiz(candidate, aiQuizzes, titleCommonTokens)) {
         aiQuizzes.push(candidate);
       }
     }
+  }
 
-    const rawCards = Array.isArray(stage2.data.flashcards) ? stage2.data.flashcards : [];
+  if (isRecord(cardRes.data) || Array.isArray(cardRes.data)) {
+    const rawCards = extractArrayFromPayload(cardRes.data, ['flashcards', 'cards', 'items', 'data']);
     for (const item of rawCards) {
       if (!isRecord(item)) continue;
       const cIdx =
@@ -2454,9 +2866,13 @@ ${excerpt(stage2DetailDigest, 4_200)}`;
           ).slice(0, 5),
   };
 
+  const missingParts: string[] = [];
+  if (aiQuizzes.length === 0) missingParts.push(`自测题（${quizRes.error || '可去测一测页点「AI 再出 5 道新题」补充'}）`);
+  if (aiFlashcards.length === 0) missingParts.push(`闪卡（${cardRes.error || '可去刷闪卡页补充'}）`);
+
   const partialWarning =
-    aiQuizzes.length === 0 || aiFlashcards.length === 0
-      ? `核心考点与前置树已提炼完成；题库/闪卡生成时接口短暂波动（${stage2.error || '请稍后点「生成新题」补充'}）`
+    missingParts.length > 0
+      ? `核心考点与前置树已提炼完成；${missingParts.join('、')}暂用本地初始版，可随时点击手动补充`
       : undefined;
 
   return { course: enrichedCourse, aiEnriched: true, warning: partialWarning };

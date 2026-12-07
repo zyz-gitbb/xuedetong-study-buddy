@@ -7,6 +7,7 @@ export const linearAlgebraCourse: Course = {
   code: 'MATH102 · 期末决胜模块',
   accent: 'teal',
   emoji: '🧊',
+  group: '示例课程',
   examHint: '相似对角化与实对称矩阵正交化占期末大题 30%+，几乎年年压轴',
   isPreset: true,
   createdAt: Date.now() - 86400000 * 2,

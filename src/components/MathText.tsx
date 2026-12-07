@@ -5,6 +5,7 @@ interface MathTextProps {
   text: string;
   className?: string;
   blockFormulaClassName?: string;
+  inline?: boolean;
 }
 
 interface Segment {
@@ -35,7 +36,6 @@ function tokenizeMath(input: string): Segment[] {
         continue;
       }
     } else if (input[i] === '$' && input[i - 1] !== '\\') {
-      // Find closing single $ on same line or short span
       let end = i + 1;
       while (end < len) {
         if (input[end] === '$' && input[end - 1] !== '\\') {
@@ -62,31 +62,6 @@ function tokenizeMath(input: string): Segment[] {
   return segments;
 }
 
-function renderInlineFormatting(text: string, keyPrefix: string): React.ReactNode[] {
-  // Handle **bold** and `code` cleanly
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-slate-900">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code
-          key={`${keyPrefix}-c-${idx}`}
-          className="rounded-md bg-sky-100/80 px-1.5 py-0.5 font-mono text-[0.9em] text-sky-900"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    return <React.Fragment key={`${keyPrefix}-t-${idx}`}>{part}</React.Fragment>;
-  });
-}
-
 function renderLatex(formula: string, displayMode: boolean): string {
   try {
     return katex.renderToString(formula, {
@@ -99,17 +74,95 @@ function renderLatex(formula: string, displayMode: boolean): string {
   }
 }
 
+function renderInlineMathAndCode(text: string, keyPrefix: string): React.ReactNode[] {
+  const segs = tokenizeMath(text);
+  return segs.flatMap((seg, sIdx) => {
+    if (seg.type === 'inline-math') {
+      const html = renderLatex(seg.value, false);
+      return (
+        <span
+          key={`${keyPrefix}-im-${sIdx}`}
+          className="mx-0.5 inline-block align-baseline text-slate-900"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      );
+    }
+    const parts = seg.value.split(/(`[^`]+`)/g);
+    return parts.map((part, pIdx) => {
+      if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+        return (
+          <code
+            key={`${keyPrefix}-c-${sIdx}-${pIdx}`}
+            className="rounded-md bg-sky-100/80 px-1.5 py-0.5 font-mono text-[0.9em] text-sky-900"
+          >
+            {part.slice(1, -1)}
+          </code>
+        );
+      }
+      return <React.Fragment key={`${keyPrefix}-t-${sIdx}-${pIdx}`}>{part}</React.Fragment>;
+    });
+  });
+}
+
+function renderRichLine(line: string, keyPrefix: string): React.ReactNode[] {
+  const parts = line.split(/(\*\*[^*\n]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-slate-900">
+          {renderInlineMathAndCode(part.slice(2, -2), `${keyPrefix}-bi-${idx}`)}
+        </strong>
+      );
+    }
+    return (
+      <React.Fragment key={`${keyPrefix}-r-${idx}`}>
+        {renderInlineMathAndCode(part, `${keyPrefix}-ri-${idx}`)}
+      </React.Fragment>
+    );
+  });
+}
+
+function splitBlockMath(input: string): { type: 'block-math' | 'prose'; value: string }[] {
+  const out: { type: 'block-math' | 'prose'; value: string }[] = [];
+  let i = 0;
+  let buf = '';
+  const flush = () => {
+    if (buf) {
+      out.push({ type: 'prose', value: buf });
+      buf = '';
+    }
+  };
+  while (i < input.length) {
+    if (input[i] === '$' && input[i + 1] === '$') {
+      const end = input.indexOf('$$', i + 2);
+      if (end !== -1) {
+        flush();
+        out.push({ type: 'block-math', value: input.slice(i + 2, end).trim() });
+        i = end + 2;
+        continue;
+      }
+    }
+    buf += input[i];
+    i++;
+  }
+  flush();
+  return out;
+}
+
 export const MathText: React.FC<MathTextProps> = React.memo(({
   text,
   className = '',
   blockFormulaClassName = '',
+  inline = false,
 }) => {
+  const isInline = inline || /\binline\b/.test(className);
+
   const rendered = useMemo(() => {
     if (!text) return null;
-    const segments = tokenizeMath(text);
-    return segments.map((seg, idx) => {
-      if (seg.type === 'block-math') {
-        const html = renderLatex(seg.value, true);
+    const chunks = splitBlockMath(text);
+    return chunks.map((chunk, idx) => {
+      if (chunk.type === 'block-math') {
+        const html = renderLatex(chunk.value, true);
         return (
           <div
             key={`bm-${idx}`}
@@ -118,19 +171,8 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
           />
         );
       }
-      if (seg.type === 'inline-math') {
-        const html = renderLatex(seg.value, false);
-        return (
-          <span
-            key={`im-${idx}`}
-            className="mx-0.5 inline-block align-baseline text-slate-900"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        );
-      }
 
-      // Split text by newlines while keeping structure clean (also render Markdown # headings cleanly)
-      const lines = seg.value.split('\n');
+      const lines = chunk.value.split('\n');
       return (
         <React.Fragment key={`tx-${idx}`}>
           {lines.map((line, lIdx) => {
@@ -141,7 +183,7 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
                   key={`ln-${idx}-${lIdx}`}
                   className="mt-2.5 mb-1 block font-extrabold text-slate-900 first:mt-0"
                 >
-                  {renderInlineFormatting(headingMatch[1].trim(), `${idx}-${lIdx}`)}
+                  {renderRichLine(headingMatch[1].trim(), `${idx}-${lIdx}`)}
                 </span>
               );
             }
@@ -149,7 +191,7 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
             return (
               <React.Fragment key={`ln-${idx}-${lIdx}`}>
                 {lIdx > 0 && !prevWasHeading && <br />}
-                {renderInlineFormatting(line, `${idx}-${lIdx}`)}
+                {renderRichLine(line, `${idx}-${lIdx}`)}
               </React.Fragment>
             );
           })}
@@ -158,6 +200,9 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
     });
   }, [text, blockFormulaClassName]);
 
+  if (isInline) {
+    return <span className={`leading-relaxed ${className}`}>{rendered}</span>;
+  }
   return <div className={`leading-relaxed ${className}`}>{rendered}</div>;
 });
 

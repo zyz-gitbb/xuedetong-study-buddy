@@ -52,30 +52,36 @@ export const WorkbenchTabs: React.FC<WorkbenchTabsProps> = ({
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-1 rounded-full border border-slate-200/70 bg-white p-1.5 shadow-sm shadow-sky-900/5">
+      <div
+        role="tablist"
+        aria-label="学习工作台阶段"
+        className="no-scrollbar flex w-full items-center justify-between gap-0.5 overflow-x-auto rounded-full border border-slate-200/70 bg-white p-1.5 shadow-sm shadow-sky-900/5 sm:w-auto sm:justify-start sm:gap-1"
+      >
         {tabs.map((tab) => {
           const isActive = activeTab === tab.id;
           return (
             <button
               key={tab.id}
+              role="tab"
+              aria-selected={isActive}
               type="button"
               onClick={() => onChangeTab(tab.id)}
-              className={`relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-extrabold transition-colors sm:px-4 sm:text-sm ${
+              className={`relative inline-flex flex-1 shrink-0 items-center justify-center gap-1 rounded-full px-2 py-2 text-xs font-extrabold whitespace-nowrap sm:flex-none sm:gap-1.5 sm:px-4 sm:text-sm ${
                 isActive
                   ? `bg-gradient-to-r ${palette.gradient} text-white shadow-sm`
-                  : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
+                  : 'text-slate-600 transition-colors hover:bg-slate-100/80 hover:text-slate-900'
               }`}
             >
               {tab.step ? (
                 <span
-                  className={`flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-black ${
+                  className={`hidden h-4 w-4 items-center justify-center rounded-full text-[10px] font-black tabular-nums sm:flex ${
                     isActive ? 'bg-white/25 text-white' : 'bg-sky-100 text-sky-700'
                   }`}
                 >
                   {tab.step}
                 </span>
               ) : (
-                tab.icon
+                <span className="hidden sm:inline-flex">{tab.icon}</span>
               )}
               <span>{tab.label}</span>
               {tab.dot && !isActive && (

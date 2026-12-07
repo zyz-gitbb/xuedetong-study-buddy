@@ -10,9 +10,13 @@ import {
   Sparkles,
   RefreshCw,
   Loader2,
+  Info,
+  KeyRound,
+  Trash2,
 } from 'lucide-react';
 import { ConceptNode, Course, WorkbenchTab } from '../types';
-import { ACCENT_PALETTES, MASTERY_META } from './theme';
+import { ACCENT_PALETTES, MASTERY_META, resolveCourseIconColor } from './theme';
+import { CourseIcon } from './CourseIcon';
 import { MathText } from './MathText';
 
 export interface OverviewAnalytics {
@@ -35,23 +39,32 @@ export interface OverviewAnalytics {
 interface CourseOverviewProps {
   course: Course;
   analytics: OverviewAnalytics;
+  isOnlineReady?: boolean;
   isReEnriching?: boolean;
   onNavigate: (tab: WorkbenchTab, opts?: { conceptId?: string; sectionId?: string; prompt?: string }) => void;
   onToggleMastery: (conceptId: string) => void;
   onOpenImport: () => void;
+  onOpenSettings?: () => void;
+  onOpenOrganizer?: () => void;
+  onDeleteAllPresets?: () => void;
   onReEnrichCourse?: () => void;
 }
 
 export const CourseOverview: React.FC<CourseOverviewProps> = ({
   course,
   analytics,
+  isOnlineReady = false,
   isReEnriching = false,
   onNavigate,
   onToggleMastery,
   onOpenImport,
+  onOpenSettings,
+  onOpenOrganizer,
+  onDeleteAllPresets,
   onReEnrichCourse,
 }) => {
   const palette = ACCENT_PALETTES[course.accent] || ACCENT_PALETTES.sky;
+  const iconColor = resolveCourseIconColor(course);
   const ringRadius = 42;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const strokeDashoffset = ringCircumference * (1 - analytics.readinessScore / 100);
@@ -96,20 +109,85 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
   ];
 
   return (
-    <div className="animate-fade-up mx-auto w-full max-w-5xl space-y-10 pb-8">
+    <div className="animate-fade-up mx-auto w-full max-w-5xl space-y-8 pb-8">
+      {/* Demo Course Notice Banner */}
+      {course.isPreset && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-200/90 bg-gradient-to-r from-sky-50/95 via-white to-indigo-50/80 px-4 py-3 text-xs text-slate-700 shadow-2xs">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-100 text-sky-600">
+              <Info className="h-3.5 w-3.5" />
+            </div>
+            <div className="space-y-0.5">
+              <p className="font-extrabold text-slate-900">
+                当前为内置示例课程（仅做功能示范用，可随时删去）
+              </p>
+              <p className="text-[11px] leading-relaxed text-slate-600">
+                高等数学、线性代数、大学物理 3 门示例课已统一收纳至顶部「示例课程」分组。要体验完整 AI 辅助功能，请在右上方配置 Key 并导入要复习的课程。
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {!isOnlineReady && onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 px-3 py-1.5 text-xs font-bold text-white shadow-2xs transition-colors hover:from-sky-600 hover:to-indigo-600"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>配置右上角 Key</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenImport}
+              className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-white px-3 py-1.5 text-xs font-bold text-sky-700 transition-colors hover:bg-sky-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>导入复习课程</span>
+            </button>
+            {onDeleteAllPresets && (
+              <button
+                type="button"
+                onClick={onDeleteAllPresets}
+                className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-500 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>删去示例</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Clean Airy Hero — Single Primary Focus */}
       <section className="relative overflow-hidden rounded-[32px] border border-sky-100/90 bg-white px-6 py-8 shadow-lg shadow-sky-900/5 sm:px-10 sm:py-10">
         <div
           className="pointer-events-none absolute -top-24 -right-24 h-72 w-72 rounded-full opacity-20"
-          style={{ background: `radial-gradient(circle, ${palette.strokeHex} 0%, transparent 70%)` }}
+          style={{ background: `radial-gradient(circle, ${iconColor} 0%, transparent 70%)` }}
         />
 
         <div className="relative flex flex-col items-start justify-between gap-8 md:flex-row md:items-center">
           <div className="max-w-xl space-y-4">
-            <div className="inline-flex items-center gap-2 rounded-full bg-slate-100/90 px-3.5 py-1 text-xs font-bold text-slate-600">
-              <span>{course.emoji}</span>
-              <span>{course.title}</span>
-              <span className="text-slate-300">·</span>
+            <div className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl bg-slate-100/90 px-3.5 py-1.5 text-xs font-bold text-slate-600 sm:rounded-full sm:py-1">
+              {course.group?.trim() && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenOrganizer}
+                    title="查看或管理该课程分组"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] font-extrabold text-slate-700 shadow-2xs transition-colors hover:text-sky-700"
+                  >
+                    <CourseIcon variant="folder" color={iconColor} size="sm" className="h-3.5 w-3.5" />
+                    <span>{course.group.trim()}</span>
+                  </button>
+                  <span className="text-slate-300">/</span>
+                </>
+              )}
+              <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                <CourseIcon color={iconColor} size="sm" />
+                <span>{course.title}</span>
+              </span>
+              <span className="hidden text-slate-300 sm:inline">·</span>
               <span className="text-sky-700">{course.subtitle}</span>
             </div>
 
@@ -121,7 +199,7 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
             </h2>
 
             <p className="text-sm leading-relaxed text-slate-500">
-              {course.examHint}。直接点下方按钮，从你最薄弱的考点开始，2 分钟就能体验完整闭环。
+              {course.examHint.replace(/[。！!]+$/, '')}。直接点下方按钮，从你最薄弱的考点开始，2 分钟就能体验完整闭环。
             </p>
 
             {/* Primary CTA + Single Subtle Secondary Link */}
@@ -190,7 +268,7 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
                   cy="52"
                   r={ringRadius}
                   fill="none"
-                  stroke={palette.strokeHex}
+                  stroke={iconColor}
                   strokeWidth="8"
                   strokeLinecap="round"
                   strokeDasharray={ringCircumference}
@@ -199,13 +277,13 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
                 />
               </svg>
               <div className="absolute inset-0 flex flex-col items-center justify-center">
-                <span className="text-2xl font-black text-slate-900">
+                <span className="text-2xl font-black text-slate-900 tabular-nums">
                   {analytics.readinessScore}%
                 </span>
-                <span className="text-[10px] font-bold text-slate-400">通关进度</span>
+                <span className="text-[10px] font-bold text-slate-500">通关进度</span>
               </div>
             </div>
-            <div className="mt-2.5 flex items-center gap-3 text-xs font-semibold text-slate-500">
+            <div className="mt-2.5 flex items-center gap-3 text-xs font-semibold whitespace-nowrap text-slate-600 tabular-nums">
               <span>薄弱 <strong className="text-rose-500">{analytics.weakConcepts}</strong></span>
               <span className="text-slate-300">|</span>
               <span>待刷卡 <strong className="text-teal-600">{analytics.dueFlashcards}</strong></span>
@@ -214,35 +292,35 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
         </div>
       </section>
 
-      {/* Lightweight 3-Step Visual Guide (Tells First-Time Users Exactly How to Use It) */}
+      {/* Unified 3-Step Visual Guide */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between px-1">
-          <h3 className="text-xs font-extrabold tracking-wider text-slate-400 uppercase">
-            新手 3 步上手指南 · 点击任意一步体验
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h3 className="text-xs font-extrabold tracking-wider text-slate-500">
+            新手 3 步上手指南
           </h3>
           <button
             type="button"
             onClick={() => onNavigate('flashcards')}
-            className="inline-flex items-center gap-1 text-xs font-bold text-teal-600 hover:text-teal-700"
+            className="inline-flex shrink-0 items-center gap-1 text-xs font-bold whitespace-nowrap text-teal-600 hover:text-teal-700 tabular-nums"
           >
             <Layers className="h-3.5 w-3.5" />
-            <span>直接去刷 3D 闪卡 ({analytics.totalFlashcards})</span>
+            <span>直接刷 3D 闪卡 ({analytics.totalFlashcards})</span>
           </button>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid divide-y divide-slate-100 overflow-hidden rounded-3xl border border-slate-200/70 bg-white shadow-sm sm:grid-cols-3 sm:divide-x sm:divide-y-0">
           {guideSteps.map((step) => (
             <button
               key={step.num}
               type="button"
               onClick={step.action}
-              className="group flex flex-col items-start rounded-3xl border border-slate-200/70 bg-white p-5 text-left shadow-2xs transition-transform duration-200 hover:-translate-y-0.5 hover:border-sky-200 hover:shadow-md"
+              className="group flex flex-col items-start p-5 text-left transition-colors hover:bg-sky-50/45"
             >
               <div className="flex w-full items-center justify-between">
                 <div className={`flex h-10 w-10 items-center justify-center rounded-2xl ${step.color}`}>
                   {step.icon}
                 </div>
-                <span className="text-xs font-black text-slate-300 transition group-hover:text-sky-400">
+                <span className="text-xs font-black text-slate-300 tabular-nums transition-colors group-hover:text-sky-500">
                   STEP {step.num}
                 </span>
               </div>
@@ -257,11 +335,11 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
 
       {/* De-boxed Clean Concept List */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between px-1">
-          <h3 className="text-xs font-extrabold tracking-wider text-slate-400 uppercase">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h3 className="text-xs font-extrabold tracking-wider text-slate-500 tabular-nums">
             本课核心考点清单（{analytics.totalConcepts} 个）
           </h3>
-          <span className="text-xs text-slate-400">点击状态胶囊可手动标记掌握度</span>
+          <span className="text-xs text-slate-500">点击状态胶囊可手动标记掌握度</span>
         </div>
 
         <div className="overflow-hidden rounded-3xl border border-slate-200/70 bg-white shadow-sm divide-y divide-slate-100">

@@ -3,8 +3,11 @@ import type {
   FormulaSymbol, PrerequisiteNode, PresetQAItem, QuizQuestion, SectionBlock,
 } from '../types';
 import { repairStoredQuiz } from './quizUtils';
+import { DEMO_COURSE_GROUP } from './courseGroups';
 
 const COURSES_KEY = 'xuedetong_courses_v1';
+const DISMISSED_PRESETS_KEY = 'xuedetong_dismissed_presets_v1';
+const PRESET_GROUP_MIGRATED_KEY = 'xuedetong_preset_group_v1';
 const AI_CONFIG_KEY = 'xuedetong_ai_config_v1';
 const CHATS_KEY = 'xuedetong_chats_v1';
 const DEFAULT_AI_CONFIG: AIConfig = {
@@ -103,7 +106,8 @@ function isPresetQA(value: unknown): value is PresetQAItem {
 function isCourse(value: unknown): value is Course {
   return isRecord(value) && isString(value.id) && value.id.trim().length > 0 && isString(value.title)
     && isString(value.subtitle) && isString(value.code) && isOneOf(value.accent, 'sky', 'teal', 'amber', 'indigo', 'rose')
-    && isString(value.emoji) && isString(value.examHint) && isNumber(value.createdAt)
+    && isString(value.emoji) && isOptional(value.iconColor, isString) && isOptional(value.group, isString)
+    && isString(value.examHint) && isNumber(value.createdAt)
     && isOptional(value.isPreset, isBoolean) && isOptional(value.sourceFileName, isString)
     && isOptional(value.rawSourceText, isString) && isOptional(value.aiEnriched, isBoolean)
     && isOptional(value.lastEnrichError, isString)
@@ -149,12 +153,51 @@ function writeStorage(key: string, value: unknown): void {
   }
 }
 
+export function loadDismissedPresetIds(): string[] {
+  const value = readStorage(DISMISSED_PRESETS_KEY);
+  return isArrayOf(value, isString) ? value : [];
+}
+
+export function saveDismissedPresetIds(ids: string[]): void {
+  writeStorage(DISMISSED_PRESETS_KEY, Array.from(new Set(ids)));
+}
+
+export function clearDismissedPresetIds(): void {
+  writeStorage(DISMISSED_PRESETS_KEY, []);
+}
+
 export function loadCourses(presets: Course[]): Course[] {
-  const saved = (decodeCourses(readStorage(COURSES_KEY)) ?? []).map((course) =>
-    course.isPreset ? course : { ...course, quizzes: course.quizzes.map(repairStoredQuiz) }
-  );
+  const rawSaved = readStorage(COURSES_KEY);
+  const hasSavedList = Array.isArray(rawSaved);
+  const dismissedIds = new Set(loadDismissedPresetIds());
+  const needsPresetGroupMigration = readStorage(PRESET_GROUP_MIGRATED_KEY) !== 1;
+
+  const saved = (decodeCourses(rawSaved) ?? []).map((course) => {
+    if (course.isPreset) {
+      if (needsPresetGroupMigration && !course.group?.trim()) {
+        return { ...course, group: DEMO_COURSE_GROUP };
+      }
+      return course;
+    }
+    return { ...course, quizzes: course.quizzes.map(repairStoredQuiz) };
+  });
+
+  if (needsPresetGroupMigration) {
+    writeStorage(PRESET_GROUP_MIGRATED_KEY, 1);
+  }
+
   const savedIds = new Set(saved.map(({ id }) => id));
-  return [...saved, ...structuredClone(presets.filter(({ id }) => !savedIds.has(id)))];
+  const missingPresets = presets.filter(
+    ({ id }) => !savedIds.has(id) && !dismissedIds.has(id)
+  );
+  const merged = hasSavedList
+    ? [...saved, ...structuredClone(missingPresets)]
+    : structuredClone(missingPresets);
+
+  if (needsPresetGroupMigration && hasSavedList) {
+    saveCourses(merged);
+  }
+  return merged;
 }
 
 export function saveCourses(courses: Course[]): void {
