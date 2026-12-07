@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, KeyRound, Loader2, RotateCcw, Sparkles, Upload } from 'lucide-react';
+import { AlertTriangle, BookOpen, KeyRound, Loader2, RotateCcw, ShieldCheck, Sparkles, Upload } from 'lucide-react';
 import { PRESET_COURSES } from './data/presets';
 import {
   AIConfig,
@@ -20,14 +20,20 @@ import {
   clearDismissedPresetIds,
   exportBackupJson,
   importBackupJson,
+  loadActiveCourseId,
   loadAIConfig,
   loadChatHistory,
   loadCourses,
   loadDismissedPresetIds,
+  loadExamDate,
+  loadTutorMode,
+  saveActiveCourseId,
   saveAIConfig,
   saveChatHistory,
   saveCourses,
   saveDismissedPresetIds,
+  saveExamDate,
+  saveTutorMode,
 } from './services/storage';
 import {
   calculateCourseAnalytics,
@@ -63,6 +69,7 @@ import { FlashcardDeck } from './components/FlashcardDeck';
 import { ImportModal } from './components/ImportModal';
 import { CourseOrganizerModal } from './components/CourseOrganizerModal';
 import { AISettingsModal, ProviderPresetOption } from './components/AISettingsModal';
+import { QuickTourModal } from './components/QuickTourModal';
 import { ToastContainer } from './components/ToastContainer';
 import { inferAccentFromHex, normalizeHexColor } from './components/theme';
 import {
@@ -110,9 +117,11 @@ function nextMastery(current: MasteryLevel): MasteryLevel {
 
 export default function App() {
   const [courses, setCourses] = useState<Course[]>(() => loadCourses(PRESET_COURSES));
-  const [activeCourseId, setActiveCourseId] = useState<string>(
-    () => courses[0]?.id ?? PRESET_COURSES[0].id
-  );
+  const [activeCourseId, setActiveCourseId] = useState<string>(() => {
+    const savedId = loadActiveCourseId();
+    if (savedId && courses.some((c) => c.id === savedId)) return savedId;
+    return courses[0]?.id ?? PRESET_COURSES[0].id;
+  });
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('overview');
   const [activeSectionId, setActiveSectionId] = useState<string>('');
   const [highlightedSectionId, setHighlightedSectionId] = useState<string | null>(null);
@@ -122,15 +131,19 @@ export default function App() {
   const [generatingQuizByCourse, setGeneratingQuizByCourse] = useState<
     Record<string, { generated: number; target: number }>
   >({});
+  const [latestNewBatchByCourse, setLatestNewBatchByCourse] = useState<
+    Record<string, { startNum: number; endNum: number; ids: string[] }>
+  >({});
   const [pendingNewQuizByCourse, setPendingNewQuizByCourse] = useState<
-    Record<string, { count: number; firstQuizId: string }>
+    Record<string, { count: number; firstQuizId: string; startNum: number; endNum: number }>
   >({});
   const [explainingQuizById, setExplainingQuizById] = useState<
     Record<string, { loading: boolean; streamingText: string; error?: string }>
   >({});
   const [verifyingQuizById, setVerifyingQuizById] = useState<Record<string, boolean>>({});
 
-  const [tutorMode, setTutorMode] = useState<TutorMode>('direct');
+  const [tutorMode, setTutorMode] = useState<TutorMode>(() => loadTutorMode());
+  const [examDate, setExamDate] = useState<string>(() => loadExamDate());
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isTutorGenerating, setIsTutorGenerating] = useState(false);
 
@@ -143,6 +156,7 @@ export default function App() {
   );
   const [organizerOpen, setOrganizerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
   const [isReEnriching, setIsReEnriching] = useState(false);
   const [reEnrichStage, setReEnrichStage] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -185,30 +199,48 @@ export default function App() {
   const onlineReady = useMemo(() => isOnlineAIReady(aiConfig), [aiConfig]);
 
   const providerOptions: ProviderPresetOption[] = useMemo(() => {
-    const meta: Record<string, { badge: string; keyUrl?: string; keyGuide: string; modelChoices?: string[] }> = {
+    const meta: Record<
+      string,
+      {
+        badge: string;
+        keyUrl?: string;
+        keyGuide: string;
+        modelChoices?: string[];
+        freeModelChoices?: boolean;
+        modelChoicesLabel?: string;
+      }
+    > = {
       zhipu: {
         badge: '推荐免费',
         keyUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys',
         keyGuide: '登录智谱 BigModel 后进入「API Keys」新建并复制粘贴到下方即可（内置 4 个免费节点遇拥堵自动切换）。',
         modelChoices: ['glm-4-flash-250414', 'glm-4-flash', 'glm-4.5-flash', 'glm-4.7-flash'],
+        freeModelChoices: true,
+        modelChoicesLabel: '内置免费模型（0 元免 Token，遇拥堵自动切换）',
       },
       deepseek: {
         badge: '超低价',
         keyUrl: 'https://platform.deepseek.com/api_keys',
         keyGuide: '登录 DeepSeek 开放平台后点击「创建 API key」复制粘贴到下方即可。',
         modelChoices: ['deepseek-chat', 'deepseek-reasoner'],
+        freeModelChoices: false,
+        modelChoicesLabel: '常用推荐模型（按平台 Token 计费）',
       },
       qwen: {
         badge: '国内直连',
         keyUrl: 'https://bailian.console.aliyun.com/',
         keyGuide: '登录阿里云百炼控制台，在右上角「API-KEY」中创建并复制密钥。',
         modelChoices: ['qwen-plus', 'qwen-turbo'],
+        freeModelChoices: false,
+        modelChoicesLabel: '常用推荐模型（按平台 Token 计费）',
       },
       siliconflow: {
         badge: '开源免费',
         keyUrl: 'https://cloud.siliconflow.cn/account/ak',
         keyGuide: '登录后进入「API 密钥」新建并复制，多款开源模型可免费使用。',
         modelChoices: ['Qwen/Qwen2.5-7B-Instruct', 'THUDM/glm-4-9b-chat'],
+        freeModelChoices: true,
+        modelChoicesLabel: '内置免费开源模型（0 元免 Token）',
       },
       custom: {
         badge: '灵活扩展',
@@ -222,6 +254,8 @@ export default function App() {
       baseUrl: p.baseUrl,
       defaultModel: p.model,
       modelChoices: meta[p.id]?.modelChoices,
+      freeModelChoices: meta[p.id]?.freeModelChoices,
+      modelChoicesLabel: meta[p.id]?.modelChoicesLabel,
       hint: p.description,
       keyUrl: meta[p.id]?.keyUrl,
       keyGuide: meta[p.id]?.keyGuide,
@@ -240,9 +274,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => saveCourses(courses), 350);
-    return () => window.clearTimeout(timer);
+    saveCourses(courses);
   }, [courses]);
+
+  useEffect(() => {
+    if (activeCourseId) saveActiveCourseId(activeCourseId);
+  }, [activeCourseId]);
+
+  useEffect(() => {
+    saveTutorMode(tutorMode);
+  }, [tutorMode]);
+
+  useEffect(() => {
+    saveExamDate(examDate);
+  }, [examDate]);
 
   useEffect(() => {
     if (!activeCourse) return;
@@ -257,8 +302,7 @@ export default function App() {
 
   useEffect(() => {
     if (!activeCourse || isTutorGenerating) return;
-    const timer = window.setTimeout(() => saveChatHistory(activeCourse.id, chatMessages), 300);
-    return () => window.clearTimeout(timer);
+    saveChatHistory(activeCourse.id, chatMessages);
   }, [chatMessages, activeCourse?.id, isTutorGenerating]);
 
   const updateActiveCourse = useCallback(
@@ -333,6 +377,7 @@ export default function App() {
                   citedSectionTitle: res.citedSectionTitle,
                   relatedConceptId: res.relatedConceptId,
                   suggestedFollowUps: res.suggestedFollowUps,
+                  isFallbackNotice: res.isFallbackNotice,
                 }
               : m
           )
@@ -357,6 +402,9 @@ export default function App() {
       tab: WorkbenchTab,
       opts?: { conceptId?: string; sectionId?: string; prompt?: string }
     ) => {
+      if (tab !== activeTabRef.current) {
+        setShowReader(false);
+      }
       setActiveTab(tab);
       if (opts?.sectionId) {
         setActiveSectionId(opts.sectionId);
@@ -523,18 +571,35 @@ export default function App() {
   const handleRecordQuizAnswer = (questionId: string, selectedIndex: number, isCorrect: boolean) => {
     const targetQ = activeCourse.quizzes.find((q) => q.id === questionId);
     updateActiveCourse((course) => {
+      const nextQuizzes = course.quizzes.map((q) =>
+        q.id === questionId
+          ? {
+              ...q,
+              lastSelectedIndex: selectedIndex,
+              lastResult: (isCorrect ? 'correct' : 'wrong') as 'correct' | 'wrong',
+              wrongCount: isCorrect ? q.wrongCount || 0 : (q.wrongCount || 0) + 1,
+            }
+          : q
+      );
+
+      // Capture first-round diagnostic baseline once student answers first 2 questions (or 1 on tiny decks)
+      let baselineQuizAccuracy = course.baselineQuizAccuracy;
+      let baselineQuizSampleSize = course.baselineQuizSampleSize;
+      if (baselineQuizAccuracy === undefined) {
+        const attempted = nextQuizzes.filter((q) => q.lastResult !== undefined);
+        const minSample = Math.min(2, nextQuizzes.length);
+        if (attempted.length >= minSample) {
+          const correctCount = attempted.filter((q) => q.lastResult === 'correct').length;
+          baselineQuizAccuracy = Math.round((correctCount / attempted.length) * 100);
+          baselineQuizSampleSize = attempted.length;
+        }
+      }
+
       const updated: Course = {
         ...course,
-        quizzes: course.quizzes.map((q) =>
-          q.id === questionId
-            ? {
-                ...q,
-                lastSelectedIndex: selectedIndex,
-                lastResult: isCorrect ? 'correct' : 'wrong',
-                wrongCount: isCorrect ? q.wrongCount || 0 : (q.wrongCount || 0) + 1,
-              }
-            : q
-        ),
+        quizzes: nextQuizzes,
+        baselineQuizAccuracy,
+        baselineQuizSampleSize,
       };
       if (!targetQ) return updated;
       const newMastery = recomputeConceptMastery(updated, targetQ.conceptId);
@@ -545,6 +610,22 @@ export default function App() {
         ),
       };
     });
+  };
+
+  const handleRetrySingleQuiz = (questionId: string) => {
+    updateActiveCourse((course) => ({
+      ...course,
+      quizzes: course.quizzes.map((q) =>
+        q.id === questionId
+          ? {
+              ...q,
+              lastResult: undefined,
+              lastSelectedIndex: undefined,
+            }
+          : q
+      ),
+    }));
+    pushToast('已重置本题，可重新选择作答 🔄', 'info');
   };
 
   const handleResetAllQuizzes = () => {
@@ -751,13 +832,17 @@ export default function App() {
     pushToast('已从本题库中移除该题 🗑️', 'info');
   };
 
-  const handleSaveMistakeAsCard = (question: QuizQuestion) => {
-    const card = createFlashcardFromMistake(question);
+  const handleSaveMistakeAsCard = (question: QuizQuestion, isCorrect: boolean) => {
+    const card = createFlashcardFromMistake(question, isCorrect);
     updateActiveCourse((course) => ({
       ...course,
       flashcards: [card, ...course.flashcards],
     }));
-    pushToast('错题已存入闪卡库，考前记得翻一遍 🃏');
+    pushToast(
+      isCorrect
+        ? '好题已存入闪卡库，考前方便速刷 🃏'
+        : '错题已存入闪卡库，考前记得翻一遍 🃏'
+    );
   };
 
   const handleGenerateMoreQuizzes = async (
@@ -765,6 +850,7 @@ export default function App() {
   ): Promise<void> => {
     if (!activeCourse) return;
     const targetCourse = activeCourse;
+    const baseQuizCount = targetCourse.quizzes.length;
     const targetCount = 5;
     if (generatingQuizLockRef.current[targetCourse.id]) return;
     generatingQuizLockRef.current[targetCourse.id] = true;
@@ -779,25 +865,34 @@ export default function App() {
       return next;
     });
 
-    const streamedIds = new Set<string>();
+    const streamedIds: string[] = [];
+    const streamedIdSet = new Set<string>();
     let firstNewQuizId: string | null = null;
     let jumpedToFirst = false;
     let statusInfo: { usedOnlineAI: boolean; error?: string } | undefined;
 
     const commitQuizBatchItem = (question: QuizQuestion, generatedCount: number, target: number) => {
-      streamedIds.add(question.id);
+      if (!streamedIdSet.has(question.id)) {
+        streamedIdSet.add(question.id);
+        streamedIds.push(question.id);
+      }
       if (!firstNewQuizId) firstNewQuizId = question.id;
 
+      // Append new questions cleanly to the END of course.quizzes so existing question numbers never shift
       setCourses((prev) =>
         prev.map((course) => {
           if (course.id !== targetCourse.id) return course;
           if (course.quizzes.some((q) => q.id === question.id)) return course;
-          const batchCountBefore = course.quizzes.filter((q) => streamedIds.has(q.id)).length;
-          const nextQuizzes = [...course.quizzes];
-          nextQuizzes.splice(batchCountBefore, 0, question);
-          return { ...course, quizzes: nextQuizzes };
+          return { ...course, quizzes: [...course.quizzes, question] };
         })
       );
+
+      const startNum = baseQuizCount + 1;
+      const endNum = baseQuizCount + streamedIds.length;
+      setLatestNewBatchByCourse((prev) => ({
+        ...prev,
+        [targetCourse.id]: { startNum, endNum, ids: [...streamedIds] },
+      }));
 
       setGeneratingQuizByCourse((prev) => ({
         ...prev,
@@ -815,7 +910,12 @@ export default function App() {
       } else if (!jumpedToFirst && firstNewQuizId) {
         setPendingNewQuizByCourse((prev) => ({
           ...prev,
-          [targetCourse.id]: { count: generatedCount, firstQuizId: firstNewQuizId! },
+          [targetCourse.id]: {
+            count: streamedIds.length,
+            firstQuizId: firstNewQuizId!,
+            startNum,
+            endNum,
+          },
         }));
       }
     };
@@ -834,21 +934,28 @@ export default function App() {
         },
       });
 
-      const unstreamed = newQuizzes.filter((q) => !streamedIds.has(q.id));
+      const unstreamed = newQuizzes.filter((q) => !streamedIdSet.has(q.id));
       if (unstreamed.length > 0) {
         if (!firstNewQuizId) firstNewQuizId = unstreamed[0].id;
+        for (const q of unstreamed) {
+          streamedIdSet.add(q.id);
+          streamedIds.push(q.id);
+        }
         setCourses((prev) =>
           prev.map((course) => {
             if (course.id !== targetCourse.id) return course;
             const existingIds = new Set(course.quizzes.map((q) => q.id));
-            const toInsert = unstreamed.filter((q) => !existingIds.has(q.id));
-            if (toInsert.length === 0) return course;
-            const batchCountBefore = course.quizzes.filter((q) => streamedIds.has(q.id)).length;
-            const nextQuizzes = [...course.quizzes];
-            nextQuizzes.splice(batchCountBefore, 0, ...toInsert);
-            return { ...course, quizzes: nextQuizzes };
+            const toAppend = unstreamed.filter((q) => !existingIds.has(q.id));
+            if (toAppend.length === 0) return course;
+            return { ...course, quizzes: [...course.quizzes, ...toAppend] };
           })
         );
+        const startNum = baseQuizCount + 1;
+        const endNum = baseQuizCount + streamedIds.length;
+        setLatestNewBatchByCourse((prev) => ({
+          ...prev,
+          [targetCourse.id]: { startNum, endNum, ids: [...streamedIds] },
+        }));
         const canAutoJump =
           activeTabRef.current === 'quiz' &&
           activeCourseIdRef.current === targetCourse.id &&
@@ -859,16 +966,24 @@ export default function App() {
         } else if (!jumpedToFirst && firstNewQuizId) {
           setPendingNewQuizByCourse((prev) => ({
             ...prev,
-            [targetCourse.id]: { count: newQuizzes.length, firstQuizId: firstNewQuizId! },
+            [targetCourse.id]: {
+              count: streamedIds.length,
+              firstQuizId: firstNewQuizId!,
+              startNum,
+              endNum,
+            },
           }));
         }
       }
 
       if (newQuizzes.length > 0) {
+        const startNum = baseQuizCount + 1;
+        const endNum = baseQuizCount + newQuizzes.length;
+        const rangeLabel = endNum > startNum ? `第 ${startNum}–${endNum} 题` : `第 ${startNum} 题`;
         pushToast(
           statusInfo?.usedOnlineAI
-            ? `✨ AI 已结合课件细节新出 ${newQuizzes.length} 道不重复考题 🎯`
-            : `已补充 ${newQuizzes.length} 道自测题 🎯`
+            ? `✨ 已在末尾追加 ${rangeLabel}（共 ${newQuizzes.length} 道不重复新题）🎯`
+            : `已在末尾补充 ${rangeLabel} 🎯`
         );
       } else if (statusInfo?.error) {
         pushToast(statusInfo.error, 'warning');
@@ -1322,7 +1437,7 @@ export default function App() {
           showReader={showReader}
           onChangeTab={(tab) => {
             setActiveTab(tab);
-            if (tab === 'overview') setShowReader(false);
+            setShowReader(false);
           }}
           onToggleReader={() => setShowReader((prev) => !prev)}
         />
@@ -1398,14 +1513,20 @@ export default function App() {
           <CourseOverview
             course={activeCourse}
             analytics={analytics}
+            examDate={examDate}
             isOnlineReady={onlineReady}
             isReEnriching={isReEnriching}
+            onChangeExamDate={(nextDate) => {
+              setExamDate(nextDate);
+              pushToast(`已更新期末目标日期为 ${nextDate}`, 'info');
+            }}
             onNavigate={handleNavigate}
             onToggleMastery={handleToggleMastery}
             onOpenImport={() => {
               setImportDefaults(null);
               setImportOpen(true);
             }}
+            onOpenTour={() => setTourOpen(true)}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenOrganizer={() => setOrganizerOpen(true)}
             onDeleteAllPresets={handleDeleteAllPresets}
@@ -1418,7 +1539,7 @@ export default function App() {
             }`}
           >
             {showReader && (
-              <div className="animate-fade-up lg:sticky lg:top-[84px] lg:max-h-[calc(100vh-110px)]">
+              <div className="animate-fade-up lg:sticky lg:top-4 lg:max-h-[calc(100vh-32px)]">
                 <CourseReader
                   course={activeCourse}
                   activeSectionId={activeSectionId}
@@ -1443,6 +1564,7 @@ export default function App() {
                   }
                   onSaveBlockAsCard={handleSaveBlockAsCard}
                   onAddUserNote={handleAddUserNote}
+                  onClose={() => setShowReader(false)}
                 />
               </div>
             )}
@@ -1452,6 +1574,7 @@ export default function App() {
                 <PrerequisiteTree
                   course={activeCourse}
                   activeConceptId={activeConceptId}
+                  isOnlineReady={onlineReady}
                   onSelectConcept={(cid) => {
                     setActiveConceptId(cid);
                     const found = activeCourse.concepts.find((c) => c.id === cid);
@@ -1487,6 +1610,7 @@ export default function App() {
                     handleNavigate('prereq', { conceptId, sectionId })
                   }
                   onSaveAnswerAsCard={handleSaveAnswerAsCard}
+                  onOpenSettings={() => setSettingsOpen(true)}
                 />
               )}
 
@@ -1498,6 +1622,7 @@ export default function App() {
                   isOnlineReady={onlineReady}
                   isGeneratingQuizzes={Boolean(generatingQuizByCourse[activeCourse.id])}
                   quizGenProgress={generatingQuizByCourse[activeCourse.id] ?? null}
+                  latestNewBatch={latestNewBatchByCourse[activeCourse.id] ?? null}
                   pendingNewQuiz={pendingNewQuizByCourse[activeCourse.id] ?? null}
                   explainingQuizById={explainingQuizById}
                   verifyingQuizById={verifyingQuizById}
@@ -1514,6 +1639,7 @@ export default function App() {
                   onChangeActiveQuizId={setActiveQuizId}
                   onClearFocusConcept={() => setQuizFocusConceptId(null)}
                   onRecordAnswer={handleRecordQuizAnswer}
+                  onRetryQuestion={handleRetrySingleQuiz}
                   onResetAllQuizzes={handleResetAllQuizzes}
                   onJumpToPrereq={(conceptId, sectionId) =>
                     handleNavigate('prereq', { conceptId, sectionId })
@@ -1542,9 +1668,37 @@ export default function App() {
       </main>
       )}
 
-      <footer className="mt-8 py-5 text-center text-xs text-slate-400">
-        学得通 · BUCT 期末学习搭子
+      <footer className="mt-8 border-t border-slate-200/60 py-5 text-center text-xs text-slate-500">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-center gap-x-4 gap-y-2 px-4">
+          <span className="font-semibold text-slate-500">学得通 · BUCT 期末学习搭子</span>
+          <span className="hidden text-slate-300 sm:inline">·</span>
+          <button
+            type="button"
+            onClick={() => setTourOpen(true)}
+            className="inline-flex items-center gap-1 font-semibold text-sky-700 transition-colors hover:text-sky-900 hover:underline"
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            <span>使用说明与 1 分钟演示</span>
+          </button>
+          <span className="hidden text-slate-300 sm:inline">·</span>
+          <span className="inline-flex items-center gap-1 text-slate-400">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+            <span>所有课件与 API Key 仅保存在本地浏览器，不上传第三方服务器</span>
+          </span>
+        </div>
       </footer>
+
+      <QuickTourModal
+        open={tourOpen}
+        isOnlineReady={onlineReady}
+        onClose={() => setTourOpen(false)}
+        onJumpTab={(tab) => handleNavigate(tab)}
+        onOpenImport={() => {
+          setImportDefaults(null);
+          setImportOpen(true);
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       <ImportModal
         open={importOpen}

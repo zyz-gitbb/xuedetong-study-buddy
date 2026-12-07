@@ -32,7 +32,8 @@ interface QuizPanelProps {
   isOnlineReady: boolean;
   isGeneratingQuizzes: boolean;
   quizGenProgress?: { generated: number; target: number } | null;
-  pendingNewQuiz: { count: number; firstQuizId: string } | null;
+  latestNewBatch?: { startNum: number; endNum: number; ids: string[] } | null;
+  pendingNewQuiz: { count: number; firstQuizId: string; startNum: number; endNum: number } | null;
   explainingQuizById: Record<string, { loading: boolean; streamingText: string; error?: string }>;
   verifyingQuizById: Record<string, boolean>;
   onDismissPendingNewQuiz: () => void;
@@ -40,9 +41,10 @@ interface QuizPanelProps {
   onChangeActiveQuizId?: (quizId: string | null) => void;
   onClearFocusConcept: () => void;
   onRecordAnswer: (questionId: string, selectedIndex: number, isCorrect: boolean) => void;
+  onRetryQuestion: (questionId: string) => void;
   onResetAllQuizzes: () => void;
   onJumpToPrereq: (conceptId: string, sectionId: string) => void;
-  onSaveMistakeAsCard: (question: QuizQuestion) => void;
+  onSaveMistakeAsCard: (question: QuizQuestion, isCorrect: boolean) => void;
   onGenerateMoreQuizzes: (focusConceptId?: string) => Promise<void>;
   onExplainQuestion: (question: QuizQuestion, selectedIndex: number | undefined) => Promise<void>;
   onVerifyAndFixQuestion: (question: QuizQuestion) => Promise<void>;
@@ -68,6 +70,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
   isOnlineReady,
   isGeneratingQuizzes,
   quizGenProgress,
+  latestNewBatch,
   pendingNewQuiz,
   explainingQuizById,
   verifyingQuizById,
@@ -76,6 +79,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
   onChangeActiveQuizId,
   onClearFocusConcept,
   onRecordAnswer,
+  onRetryQuestion,
   onResetAllQuizzes,
   onJumpToPrereq,
   onSaveMistakeAsCard,
@@ -100,21 +104,39 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
     [course.concepts]
   );
 
-  const filteredQuestions = useMemo(() => {
+  const baseQuestions = useMemo(() => {
     let list = course.quizzes;
     if (focusConceptId) {
       const exact = list.filter((q) => q.conceptId === focusConceptId);
       if (exact.length > 0) list = exact;
     }
+    return list;
+  }, [course.quizzes, focusConceptId]);
+
+  const weakQuestions = useMemo(
+    () => baseQuestions.filter((q) => weakConceptIds.has(q.conceptId)),
+    [baseQuestions, weakConceptIds]
+  );
+
+  const wrongQuestions = useMemo(
+    () => baseQuestions.filter((q) => q.lastResult === 'wrong'),
+    [baseQuestions]
+  );
+
+  const filteredQuestions = useMemo(() => {
     if (filter === 'weak') {
-      const weak = list.filter((q) => weakConceptIds.has(q.conceptId));
-      return weak.length > 0 ? weak : list;
+      return weakQuestions.length > 0 ? weakQuestions : baseQuestions;
     }
     if (filter === 'wrong') {
-      return list.filter((q) => q.lastResult === 'wrong');
+      return wrongQuestions;
     }
-    return list;
-  }, [course.quizzes, focusConceptId, filter, weakConceptIds]);
+    return baseQuestions;
+  }, [baseQuestions, weakQuestions, wrongQuestions, filter]);
+
+  const newBatchIdSet = useMemo(
+    () => new Set(latestNewBatch?.ids ?? []),
+    [latestNewBatch]
+  );
 
   const initialIdx = useMemo(() => {
     if (activeQuizId) {
@@ -169,8 +191,8 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
     onRecordAnswer(question.id, optIndex, optIndex === question.correctIndex);
   };
 
-  const handleSaveCard = (question: QuizQuestion) => {
-    onSaveMistakeAsCard(question);
+  const handleSaveCard = (question: QuizQuestion, isCorrect: boolean) => {
+    onSaveMistakeAsCard(question, isCorrect);
     setSavedCardIds((prev) => ({ ...prev, [question.id]: true }));
   };
 
@@ -219,9 +241,9 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
           <div className="flex items-center gap-1 rounded-full bg-white/80 p-1 shadow-2xs">
             {(
               [
-                { id: 'all', label: `全部 (${course.quizzes.length})` },
-                { id: 'weak', label: '专攻薄弱' },
-                { id: 'wrong', label: '错题本' },
+                { id: 'all', label: `全部 (${baseQuestions.length})` },
+                { id: 'weak', label: `专攻薄弱 (${weakQuestions.length > 0 ? weakQuestions.length : baseQuestions.length})` },
+                { id: 'wrong', label: `错题本 (${wrongQuestions.length})` },
               ] as const
             ).map((item) => (
               <button
@@ -288,6 +310,28 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
         </div>
       </div>
 
+      {/* Transparent Weak Filter Explanation Strip */}
+      {filter === 'weak' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sky-100 bg-sky-50/75 px-3.5 py-2 text-[11px] font-semibold text-sky-900">
+          <span>
+            {weakQuestions.length > 0 && weakQuestions.length < baseQuestions.length
+              ? `筛选规则：仅展示「薄弱 / 待巩固」考点的 ${weakQuestions.length} 道题（已自动隐藏「已掌握」考点的 ${baseQuestions.length - weakQuestions.length} 道题）`
+              : weakQuestions.length === 0
+                ? `筛选规则：本课所有考点均已标记「已掌握」，已为你展示全部 ${baseQuestions.length} 道题用于考前巩固`
+                : `筛选规则：当前全部 ${weakQuestions.length} 道题均属于「薄弱 / 待巩固」考点`}
+          </span>
+          {weakQuestions.length < baseQuestions.length && (
+            <button
+              type="button"
+              onClick={() => setFilter('all')}
+              className="shrink-0 font-bold text-sky-700 underline underline-offset-2 hover:text-sky-900"
+            >
+              查看全部 {baseQuestions.length} 题
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Single-Question Focus Stage */}
       {filteredQuestions.length === 0 ? (
         <div className="rounded-[28px] border border-white/90 bg-white/90 p-12 text-center shadow-sm">
@@ -330,7 +374,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
           {pendingNewQuiz && (
             <div className="animate-fade-up flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-xs text-emerald-900 shadow-2xs">
               <span className="font-bold">
-                ✨ 后台已出好 {pendingNewQuiz.count} 道新题（当前解析已为你保留，未强制跳转）
+                ✨ 已在题库末尾追加新题 第 {pendingNewQuiz.startNum}–{pendingNewQuiz.endNum} 题（当前解析已保留）
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -340,12 +384,11 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                     onDismissPendingNewQuiz();
                     setFilter('all');
                     onChangeActiveQuizId?.(targetId);
-                    setCurrentIdx(0);
                     setFinishedRound(false);
                   }}
                   className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white transition hover:bg-emerald-700"
                 >
-                  <span>立即去做新题</span>
+                  <span>去第 {pendingNewQuiz.startNum} 题做新题</span>
                   <ArrowRight className="h-3 w-3" />
                 </button>
                 <button
@@ -406,26 +449,49 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                   const qPick = getSavedPick(q);
                   const qResult = q.lastResult ?? (qPick !== undefined ? (qPick === q.correctIndex ? 'correct' : 'wrong') : undefined);
                   const isCurrent = idx === safeIdx;
+                  const isNewQ = newBatchIdSet.has(q.id);
                   const pillStyle =
                     qResult === 'correct'
                       ? 'border-emerald-300 bg-emerald-100 text-emerald-800'
                       : qResult === 'wrong'
                         ? 'border-rose-300 bg-rose-100 text-rose-800'
-                        : 'border-slate-200 bg-white text-slate-500 hover:border-sky-300';
+                        : isNewQ
+                          ? 'border-sky-300 bg-sky-50 text-sky-700 hover:border-sky-400'
+                          : 'border-slate-200 bg-white text-slate-500 hover:border-sky-300';
                   return (
                     <button
                       key={q.id}
                       type="button"
                       onClick={() => goToIndex(idx)}
-                      title={`第 ${idx + 1} 题${qResult === 'correct' ? '（已答对）' : qResult === 'wrong' ? '（已答错）' : '（未作答）'}`}
-                      className={`flex h-6 min-w-6 items-center justify-center rounded-full border px-1.5 text-[11px] font-bold tabular-nums transition ${pillStyle} ${
+                      title={`第 ${idx + 1} 题${isNewQ ? '（新追加）' : ''}${qResult === 'correct' ? '（已答对）' : qResult === 'wrong' ? '（已答错）' : '（未作答）'}`}
+                      className={`relative flex h-6 min-w-6 items-center justify-center rounded-full border px-1.5 text-[11px] font-bold tabular-nums transition ${pillStyle} ${
                         isCurrent ? 'ring-2 ring-sky-500 ring-offset-1' : ''
                       }`}
                     >
                       {idx + 1}
+                      {isNewQ && qResult === undefined && (
+                        <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-sky-500 ring-1 ring-white" />
+                      )}
                     </button>
                   );
                 })}
+                {filter === 'all' && latestNewBatch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const firstId = latestNewBatch.ids[0];
+                      const targetIdx = filteredQuestions.findIndex((q) => q.id === firstId);
+                      if (targetIdx >= 0) goToIndex(targetIdx);
+                    }}
+                    className="ml-1 inline-flex items-center gap-1 rounded-full bg-sky-100/90 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700 tabular-nums transition hover:bg-sky-200/80"
+                  >
+                    <Sparkles className="h-2.5 w-2.5" />
+                    <span>
+                      新题 {latestNewBatch.startNum}
+                      {latestNewBatch.endNum > latestNewBatch.startNum ? `–${latestNewBatch.endNum}` : ''}
+                    </span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -524,13 +590,30 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={Boolean(verifyingQuizById[activeQ.id])}
+                          onClick={() => onRetryQuestion(activeQ.id)}
+                          title="清空本题作答状态，重新选一次"
+                          className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50/75 px-2.5 py-1 text-[11px] font-bold text-sky-700 transition hover:bg-sky-100"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>重做本题</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!isOnlineReady || Boolean(verifyingQuizById[activeQ.id])}
                           onClick={() => void onVerifyAndFixQuestion(activeQ)}
-                          title="如果怀疑这道 AI 出题的标准答案或解析本身有误，点此让 AI 对照原课件独立复核并自动修正判分"
-                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50/80 px-2.5 py-1 text-[11px] font-bold text-slate-500 transition hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-60"
+                          title={
+                            isOnlineReady
+                              ? '如果怀疑这道 AI 出题的标准答案或解析本身有误，点此让 AI 对照原课件独立复核并自动修正判分'
+                              : '离线模式暂不可用，请在右上角「AI 设置」配置在线模型后启用核验纠错'
+                          }
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                            isOnlineReady
+                              ? 'border-slate-200 bg-slate-50/80 text-slate-500 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-60'
+                              : 'cursor-not-allowed border-dashed border-slate-200 bg-slate-100/80 text-slate-400'
+                          }`}
                         >
                           {verifyingQuizById[activeQ.id] ? (
                             <>
@@ -540,7 +623,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                           ) : (
                             <>
                               <ShieldCheck className="h-3 w-3" />
-                              <span>疑似有误？核验纠错</span>
+                              <span>{isOnlineReady ? '疑似有误？核验纠错' : '核验纠错（需配 Key）'}</span>
                             </>
                           )}
                         </button>
@@ -631,7 +714,7 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                         <button
                           type="button"
                           disabled={isCardSaved}
-                          onClick={() => handleSaveCard(activeQ)}
+                          onClick={() => handleSaveCard(activeQ, isCorrect)}
                           className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
                             isCardSaved
                               ? 'bg-emerald-50 text-emerald-700'
@@ -641,12 +724,12 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({
                           {isCardSaved ? (
                             <>
                               <Check className="h-3.5 w-3.5" />
-                              <span>已存错题闪卡</span>
+                              <span>{isCorrect ? '已存复习闪卡' : '已存错题闪卡'}</span>
                             </>
                           ) : (
                             <>
                               <BookmarkPlus className="h-3.5 w-3.5" />
-                              <span>存为错题闪卡</span>
+                              <span>{isCorrect ? '存为复习闪卡' : '存为错题闪卡'}</span>
                             </>
                           )}
                         </button>

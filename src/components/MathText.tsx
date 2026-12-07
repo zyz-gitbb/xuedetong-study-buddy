@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import katex from 'katex';
 
 interface MathTextProps {
@@ -13,7 +13,109 @@ interface Segment {
   value: string;
 }
 
-function tokenizeMath(input: string): Segment[] {
+function renderLatex(formula: string, displayMode: boolean): string {
+  try {
+    return katex.renderToString(formula, {
+      displayMode,
+      throwOnError: false,
+      strict: false,
+    });
+  } catch {
+    return formula;
+  }
+}
+
+function sanitizeFormulaForKatex(formula: string): string {
+  let cleaned = formula.trim().replace(/^\$\$?/, '').replace(/\$\$?$/, '').trim();
+  // Replace range tilde between alphanumerics (e.g., D7H~D0H, 0~5V) with \sim instead of LaTeX space
+  cleaned = cleaned.replace(/([A-Za-z0-9])~([A-Za-z0-9])/gu, '$1\\sim $2');
+  // Wrap bare CJK runs (requiring at least one Han character, never ASCII parentheses) in \text{...}
+  cleaned = cleaned.replace(
+    /(\\text\{[^}]*\})|([\p{Script=Han}][\p{Script=Han}，。、；：（）]*)/gu,
+    (match, existingText, hanRun) => {
+      if (existingText) return existingText;
+      return `\\text{${hanRun}}`;
+    },
+  );
+  return cleaned;
+}
+
+/**
+ * Automatically shrinks wide display formulas slightly on narrow screens so the
+ * full equation remains readable without clipping, falling back to smooth
+ * horizontal scroll only for extraordinarily long expressions.
+ */
+const AutoFitDisplayFormula: React.FC<{ html: string; className?: string }> = React.memo(
+  ({ html, className = '' }) => {
+    const outerRef = useRef<HTMLDivElement | null>(null);
+    const innerRef = useRef<HTMLDivElement | null>(null);
+    const [fontScale, setFontScale] = useState(1);
+
+    useLayoutEffect(() => {
+      const outer = outerRef.current;
+      const inner = innerRef.current;
+      if (!outer || !inner) return;
+
+      const recompute = () => {
+        // Reset scale momentarily to measure natural formula width accurately
+        inner.style.fontSize = '100%';
+        const available = outer.clientWidth - 4;
+        const natural = inner.scrollWidth;
+        if (available > 0 && natural > available) {
+          const next = Math.max(0.68, Math.floor((available / natural) * 100) / 100);
+          setFontScale(next);
+          inner.style.fontSize = `${Math.round(next * 100)}%`;
+        } else {
+          setFontScale(1);
+          inner.style.fontSize = '100%';
+        }
+      };
+
+      recompute();
+
+      if (typeof ResizeObserver !== 'undefined') {
+        let rafId = 0;
+        const ro = new ResizeObserver(() => {
+          if (rafId) window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(recompute);
+        });
+        ro.observe(outer);
+        return () => {
+          if (rafId) window.cancelAnimationFrame(rafId);
+          ro.disconnect();
+        };
+      }
+      window.addEventListener('resize', recompute);
+      return () => window.removeEventListener('resize', recompute);
+    }, [html]);
+
+    return (
+      <div
+        ref={outerRef}
+        className={`w-full overflow-x-auto ${className}`}
+      >
+        <div
+          ref={innerRef}
+          style={{ fontSize: `${Math.round(fontScale * 100)}%` }}
+          className="inline-block min-w-full text-center"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      </div>
+    );
+  },
+);
+
+/**
+ * Normalize standard LaTeX delimiters `\[...\]` and `\(...\)` into `$$...$$` / `$...$`
+ * while preserving escaped characters and avoiding false triggers.
+ */
+function normalizeMathDelimiters(input: string): string {
+  return input
+    .replace(/\\\[([\s\S]+?)\\\]/gu, (_, inner: string) => `$$${inner.trim()}$$`)
+    .replace(/\\\(([^\n]+?)\\\)/gu, (_, inner: string) => `$${inner.trim()}$`);
+}
+
+function tokenizeInlineMath(input: string): Segment[] {
   const segments: Segment[] = [];
   let i = 0;
   const len = input.length;
@@ -31,7 +133,7 @@ function tokenizeMath(input: string): Segment[] {
       const end = input.indexOf('$$', i + 2);
       if (end !== -1) {
         flushText();
-        segments.push({ type: 'block-math', value: input.slice(i + 2, end).trim() });
+        segments.push({ type: 'inline-math', value: input.slice(i + 2, end).trim() });
         i = end + 2;
         continue;
       }
@@ -62,67 +164,81 @@ function tokenizeMath(input: string): Segment[] {
   return segments;
 }
 
-function renderLatex(formula: string, displayMode: boolean): string {
-  try {
-    return katex.renderToString(formula, {
-      displayMode,
-      throwOnError: false,
-      strict: false,
-    });
-  } catch {
-    return formula;
-  }
-}
-
-function renderInlineMathAndCode(text: string, keyPrefix: string): React.ReactNode[] {
-  const segs = tokenizeMath(text);
-  return segs.flatMap((seg, sIdx) => {
-    if (seg.type === 'inline-math') {
-      const html = renderLatex(seg.value, false);
+function renderCodeAndPlain(text: string, keyPrefix: string): React.ReactNode[] {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, pIdx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
       return (
-        <span
-          key={`${keyPrefix}-im-${sIdx}`}
-          className="mx-0.5 inline-block align-baseline text-slate-900"
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
+        <code
+          key={`${keyPrefix}-c-${pIdx}`}
+          className="rounded-md bg-sky-100/80 px-1.5 py-0.5 font-mono text-[0.9em] text-sky-900"
+        >
+          {part.slice(1, -1)}
+        </code>
       );
     }
-    const parts = seg.value.split(/(`[^`]+`)/g);
-    return parts.map((part, pIdx) => {
-      if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-        return (
-          <code
-            key={`${keyPrefix}-c-${sIdx}-${pIdx}`}
-            className="rounded-md bg-sky-100/80 px-1.5 py-0.5 font-mono text-[0.9em] text-sky-900"
-          >
-            {part.slice(1, -1)}
-          </code>
-        );
-      }
-      return <React.Fragment key={`${keyPrefix}-t-${sIdx}-${pIdx}`}>{part}</React.Fragment>;
-    });
+    return <React.Fragment key={`${keyPrefix}-t-${pIdx}`}>{part}</React.Fragment>;
   });
 }
 
+/**
+ * Renders a single line containing `**bold**`, inline `$...$` math, and `` `code` ``.
+ * Crucially, inline math spans are protected FIRST so `*` characters inside LaTeX
+ * (or bold spans wrapping `$...$`) never break math parsing into raw `$...` text.
+ */
 function renderRichLine(line: string, keyPrefix: string): React.ReactNode[] {
-  const parts = line.split(/(\*\*[^*\n]+\*\*)/g);
-  return parts.map((part, idx) => {
+  const mathTokens = tokenizeInlineMath(line);
+  // Replace inline-math segments with safe sentinel tokens before splitting **bold**
+  const mathHtmlMap: string[] = [];
+  const placeholderText = mathTokens
+    .map((seg) => {
+      if (seg.type === 'inline-math') {
+        const tokenIdx = mathHtmlMap.length;
+        mathHtmlMap.push(renderLatex(sanitizeFormulaForKatex(seg.value), false));
+        return `\uE000MATH${tokenIdx}\uE001`;
+      }
+      return seg.value;
+    })
+    .join('');
+
+  const renderWithSentinels = (fragment: string, fragKey: string): React.ReactNode[] => {
+    const pieces = fragment.split(/(\uE000MATH\d+\uE001)/g);
+    return pieces.flatMap((piece, pIdx) => {
+      const m = piece.match(/^\uE000MATH(\d+)\uE001$/);
+      if (m) {
+        const html = mathHtmlMap[Number(m[1])] ?? '';
+        return (
+          <span
+            key={`${fragKey}-im-${pIdx}`}
+            className="mx-0.5 inline-block align-baseline text-slate-900"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        );
+      }
+      if (!piece) return [];
+      return renderCodeAndPlain(piece, `${fragKey}-p-${pIdx}`);
+    });
+  };
+
+  const boldParts = placeholderText.split(/(\*\*[^*\n]+\*\*)/g);
+  return boldParts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
         <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-slate-900">
-          {renderInlineMathAndCode(part.slice(2, -2), `${keyPrefix}-bi-${idx}`)}
+          {renderWithSentinels(part.slice(2, -2), `${keyPrefix}-bi-${idx}`)}
         </strong>
       );
     }
     return (
       <React.Fragment key={`${keyPrefix}-r-${idx}`}>
-        {renderInlineMathAndCode(part, `${keyPrefix}-ri-${idx}`)}
+        {renderWithSentinels(part, `${keyPrefix}-ri-${idx}`)}
       </React.Fragment>
     );
   });
 }
 
 function splitBlockMath(input: string): { type: 'block-math' | 'prose'; value: string }[] {
+  const normalized = normalizeMathDelimiters(input);
   const out: { type: 'block-math' | 'prose'; value: string }[] = [];
   let i = 0;
   let buf = '';
@@ -132,17 +248,17 @@ function splitBlockMath(input: string): { type: 'block-math' | 'prose'; value: s
       buf = '';
     }
   };
-  while (i < input.length) {
-    if (input[i] === '$' && input[i + 1] === '$') {
-      const end = input.indexOf('$$', i + 2);
+  while (i < normalized.length) {
+    if (normalized[i] === '$' && normalized[i + 1] === '$') {
+      const end = normalized.indexOf('$$', i + 2);
       if (end !== -1) {
         flush();
-        out.push({ type: 'block-math', value: input.slice(i + 2, end).trim() });
+        out.push({ type: 'block-math', value: normalized.slice(i + 2, end).trim() });
         i = end + 2;
         continue;
       }
     }
-    buf += input[i];
+    buf += normalized[i];
     i++;
   }
   flush();
@@ -162,13 +278,14 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
     const chunks = splitBlockMath(text);
     return chunks.map((chunk, idx) => {
       if (chunk.type === 'block-math') {
-        const html = renderLatex(chunk.value, true);
+        const html = renderLatex(sanitizeFormulaForKatex(chunk.value), true);
         return (
           <div
             key={`bm-${idx}`}
-            className={`my-2.5 overflow-x-auto rounded-2xl border border-sky-100 bg-gradient-to-r from-sky-50/80 via-white to-teal-50/60 px-4 py-2.5 text-center shadow-xs ${blockFormulaClassName}`}
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
+            className={`my-2.5 rounded-2xl border border-sky-100 bg-gradient-to-r from-sky-50/80 via-white to-teal-50/60 px-2.5 py-2.5 shadow-xs sm:px-4 ${blockFormulaClassName}`}
+          >
+            <AutoFitDisplayFormula html={html} />
+          </div>
         );
       }
 
@@ -206,18 +323,6 @@ export const MathText: React.FC<MathTextProps> = React.memo(({
   return <div className={`leading-relaxed ${className}`}>{rendered}</div>;
 });
 
-function sanitizeFormulaForKatex(formula: string): string {
-  let cleaned = formula.trim().replace(/^\$\$?/, '').replace(/\$\$?$/, '').trim();
-  // Replace range tilde between alphanumerics (e.g., D7H~D0H, 0~5V) with \sim instead of LaTeX space
-  cleaned = cleaned.replace(/([A-Za-z0-9])~([A-Za-z0-9])/gu, '$1\\sim $2');
-  // Wrap bare CJK runs (not already inside \text{...}) in \text{...} so KaTeX renders upright Chinese
-  cleaned = cleaned.replace(/(\\text\{[^}]*\})|([\p{Script=Han}，。、；：（）()]+)/gu, (match, existingText, hanRun) => {
-    if (existingText) return existingText;
-    return `\\text{${hanRun}}`;
-  });
-  return cleaned;
-}
-
 export const FormulaBadge: React.FC<{ formula: string; display?: boolean; className?: string }> = React.memo(({
   formula,
   display = false,
@@ -226,5 +331,14 @@ export const FormulaBadge: React.FC<{ formula: string; display?: boolean; classN
   const html = useMemo(() => {
     return renderLatex(sanitizeFormulaForKatex(formula), display);
   }, [formula, display]);
-  return <span className={className} dangerouslySetInnerHTML={{ __html: html }} />;
+
+  if (display) {
+    return <AutoFitDisplayFormula html={html} className={className} />;
+  }
+  return (
+    <span
+      className={`inline-block align-baseline ${className}`}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
 });

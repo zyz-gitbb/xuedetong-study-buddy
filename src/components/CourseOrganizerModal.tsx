@@ -123,7 +123,7 @@ export const CourseOrganizerModal: React.FC<CourseOrganizerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4"
       onClick={onClose}
     >
       <div
@@ -131,16 +131,16 @@ export const CourseOrganizerModal: React.FC<CourseOrganizerModalProps> = ({
         aria-modal="true"
         aria-label="课程收纳与图标配色"
         onClick={(e) => e.stopPropagation()}
-        className="animate-fade-up flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-white/80 bg-white shadow-2xl"
+        className="animate-fade-up flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-white/80 bg-white shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-sky-50 via-white to-teal-50 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-500 text-white shadow-sm">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 bg-gradient-to-r from-sky-50 via-white to-teal-50 px-5 py-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-500 text-white shadow-sm">
               <CourseIcon color="#ffffff" variant="folder" active size="lg" />
             </div>
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900">课程收纳与图标配色</h3>
+            <div className="min-w-0">
+              <h3 className="truncate text-base font-extrabold text-slate-900">课程收纳与图标配色</h3>
               <p className="text-xs text-slate-500">
                 把同一门课的多章 PPT 收纳进一个分组，顶部栏更清爽；可自由定制每门课的图标颜色
               </p>
@@ -150,14 +150,14 @@ export const CourseOrganizerModal: React.FC<CourseOrganizerModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="关闭课程收纳面板"
-            className="rounded-xl p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            className="shrink-0 rounded-xl p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Scrollable Content */}
-        <div className="flex-1 space-y-5 overflow-y-auto p-6">
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
           {/* Smart 1-Click Auto-Group Suggestions */}
           {suggestions.length > 0 && (
             <div className="space-y-2.5 rounded-2xl border border-sky-200/90 bg-gradient-to-r from-sky-50/90 via-indigo-50/50 to-teal-50/80 p-4">
@@ -705,14 +705,14 @@ export const CourseOrganizerModal: React.FC<CourseOrganizerModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/70 px-6 py-3">
-          <span className="text-[11px] font-medium text-slate-500">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 bg-slate-50/75 px-5 py-3 sm:flex-nowrap sm:px-6">
+          <span className="min-w-0 text-[11px] font-medium text-slate-500">
             收纳分组与图标配色均自动保存在本地，备份 JSON 时同步保留
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full bg-gradient-to-r from-sky-500 to-teal-500 px-5 py-1.5 text-xs font-bold text-white shadow-xs transition-colors hover:from-sky-600 hover:to-teal-600"
+            className="shrink-0 rounded-full bg-gradient-to-r from-sky-500 to-teal-500 px-5 py-1.5 text-xs font-bold whitespace-nowrap text-white shadow-xs transition-colors hover:from-sky-600 hover:to-teal-600"
           >
             完成
           </button>

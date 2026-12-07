@@ -1,6 +1,6 @@
 import type {
   AIConfig, ChatMessage, ConceptNode, Course, CourseSection, Flashcard,
-  FormulaSymbol, PrerequisiteNode, PresetQAItem, QuizQuestion, SectionBlock,
+  FormulaSymbol, PrerequisiteNode, PresetQAItem, QuizQuestion, SectionBlock, TutorMode,
 } from '../types';
 import { repairStoredQuiz } from './quizUtils';
 import { DEMO_COURSE_GROUP } from './courseGroups';
@@ -10,6 +10,9 @@ const DISMISSED_PRESETS_KEY = 'xuedetong_dismissed_presets_v1';
 const PRESET_GROUP_MIGRATED_KEY = 'xuedetong_preset_group_v1';
 const AI_CONFIG_KEY = 'xuedetong_ai_config_v1';
 const CHATS_KEY = 'xuedetong_chats_v1';
+const TUTOR_MODE_KEY = 'xuedetong_tutor_mode_v1';
+const ACTIVE_COURSE_KEY = 'xuedetong_active_course_v1';
+const EXAM_DATE_KEY = 'xuedetong_exam_date_v1';
 const DEFAULT_AI_CONFIG: AIConfig = {
   provider: 'offline',
   apiKey: '',
@@ -111,6 +114,8 @@ function isCourse(value: unknown): value is Course {
     && isOptional(value.isPreset, isBoolean) && isOptional(value.sourceFileName, isString)
     && isOptional(value.rawSourceText, isString) && isOptional(value.aiEnriched, isBoolean)
     && isOptional(value.lastEnrichError, isString)
+    && isOptional(value.baselineQuizAccuracy, isNumber)
+    && isOptional(value.baselineQuizSampleSize, isNumber)
     && isArrayOf(value.sections, isSection) && isArrayOf(value.concepts, isConcept)
     && isArrayOf(value.flashcards, isFlashcard) && isArrayOf(value.quizzes, isQuiz)
     && isArrayOf(value.presetQA, isPresetQA);
@@ -126,6 +131,7 @@ function isChatMessage(value: unknown): value is ChatMessage {
     && isString(value.content) && isOneOf(value.mode, 'direct', 'socratic') && isNumber(value.timestamp)
     && isOptional(value.citedSectionId, isString) && isOptional(value.citedSectionTitle, isString)
     && isOptional(value.relatedConceptId, isString) && isOptional(value.savedAsCard, isBoolean)
+    && isOptional(value.isFallbackNotice, isBoolean)
     && isOptional(value.suggestedFollowUps, (items) => isArrayOf(items, isString));
 }
 
@@ -174,10 +180,21 @@ export function loadCourses(presets: Course[]): Course[] {
 
   const saved = (decodeCourses(rawSaved) ?? []).map((course) => {
     if (course.isPreset) {
-      if (needsPresetGroupMigration && !course.group?.trim()) {
-        return { ...course, group: DEMO_COURSE_GROUP };
+      const freshPreset = presets.find((p) => p.id === course.id);
+      const nextGroup = needsPresetGroupMigration && !course.group?.trim() ? DEMO_COURSE_GROUP : course.group;
+      // Sync improved preset formulas and presetQA while preserving all user progress (mastery, quizzes, flashcards, notes)
+      if (freshPreset) {
+        return {
+          ...course,
+          group: nextGroup,
+          presetQA: structuredClone(freshPreset.presetQA),
+          concepts: course.concepts.map((c) => {
+            const freshC = freshPreset.concepts.find((fc) => fc.id === c.id);
+            return freshC ? { ...c, formula: freshC.formula } : c;
+          }),
+        };
       }
-      return course;
+      return { ...course, group: nextGroup };
     }
     return { ...course, quizzes: course.quizzes.map(repairStoredQuiz) };
   });
@@ -283,6 +300,46 @@ export function loadChatHistory(courseId: string): ChatMessage[] {
 export function saveChatHistory(courseId: string, messages: ChatMessage[]): void {
   const histories = readStorage(CHATS_KEY);
   writeStorage(CHATS_KEY, { ...(isRecord(histories) ? histories : {}), [courseId]: messages });
+}
+
+export function loadTutorMode(): TutorMode {
+  const value = readStorage(TUTOR_MODE_KEY);
+  return value === 'socratic' ? 'socratic' : 'direct';
+}
+
+export function saveTutorMode(mode: TutorMode): void {
+  writeStorage(TUTOR_MODE_KEY, mode);
+}
+
+export function loadActiveCourseId(): string | null {
+  const value = readStorage(ACTIVE_COURSE_KEY);
+  return isString(value) && value.trim() ? value : null;
+}
+
+export function saveActiveCourseId(courseId: string): void {
+  writeStorage(ACTIVE_COURSE_KEY, courseId);
+}
+
+function defaultExamDateStr(): string {
+  const target = new Date(Date.now() + 14 * 86_400_000);
+  const y = target.getFullYear();
+  const m = String(target.getMonth() + 1).padStart(2, '0');
+  const d = String(target.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function loadExamDate(): string {
+  const value = readStorage(EXAM_DATE_KEY);
+  if (isString(value) && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return value;
+  }
+  return defaultExamDateStr();
+}
+
+export function saveExamDate(dateStr: string): void {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    writeStorage(EXAM_DATE_KEY, dateStr);
+  }
 }
 
 export function exportBackupJson(courses: Course[]): string {

@@ -19,6 +19,7 @@ import { ACCENT_PALETTES, MASTERY_META } from './theme';
 interface PrerequisiteTreeProps {
   course: Course;
   activeConceptId: string;
+  isOnlineReady?: boolean;
   onSelectConcept: (conceptId: string) => void;
   onTogglePrereqUnderstood: (conceptId: string, prereqId: string) => void;
   onDigDeeper: (concept: ConceptNode, targetNode: PrerequisiteNode) => Promise<void>;
@@ -279,6 +280,7 @@ const PrereqBranchCard: React.FC<PrereqBranchCardProps> = ({
 export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
   course,
   activeConceptId,
+  isOnlineReady = false,
   onSelectConcept,
   onTogglePrereqUnderstood,
   onDigDeeper,
@@ -336,10 +338,10 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
                 setShowSymbols(false);
                 setShowTrap(false);
               }}
-              className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-bold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-bold sm:px-4 ${
                 isSelected
                   ? `border-transparent bg-gradient-to-r ${palette.gradient} text-white shadow-sm`
-                  : 'border-slate-200/70 bg-white text-slate-600 hover:border-sky-200 hover:text-slate-900'
+                  : 'border-slate-200/70 bg-white text-slate-600 transition-colors hover:border-sky-200 hover:text-slate-900'
               }`}
             >
               <span className={`h-2 w-2 shrink-0 rounded-full ${isSelected ? 'bg-white' : m.dot}`} />
@@ -355,7 +357,7 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
       </div>
 
       {/* Main Concept Stage — Clean, Airy, De-boxed */}
-      <section className="rounded-[28px] border border-slate-200/70 bg-white p-6 shadow-md shadow-sky-900/5 sm:p-7">
+      <section className="rounded-[28px] border border-slate-200/70 bg-white p-4 shadow-md shadow-sky-900/5 sm:p-7">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
@@ -394,10 +396,8 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
 
         {/* Clean Formula Centerpiece + On-Demand Symbol Translator */}
         {activeConcept.formula && (
-          <div className="mt-5 rounded-2xl bg-gradient-to-r from-sky-50/75 via-white to-teal-50/60 px-5 py-4 text-center">
-            <div className="overflow-x-auto">
-              <FormulaBadge formula={activeConcept.formula} display />
-            </div>
+          <div className="mt-5 rounded-2xl bg-gradient-to-r from-sky-50/75 via-white to-teal-50/60 px-2.5 py-3.5 text-center sm:px-5 sm:py-4">
+            <FormulaBadge formula={activeConcept.formula} display />
 
             {activeConcept.formulaBreakdown && activeConcept.formulaBreakdown.length > 0 && (
               <div className="mt-2.5">
@@ -485,9 +485,18 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
           {onExpandConcept && (
             <button
               type="button"
-              disabled={expandingConcept}
+              disabled={expandingConcept || !isOnlineReady}
+              title={
+                isOnlineReady
+                  ? '结合原课件用在线 AI 深度扩写本考点的前置精讲卡'
+                  : '离线模式暂不可用，请先在右上角「AI 设置」配置在线模型'
+              }
               onClick={() => void handleExpand()}
-              className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-white px-3.5 py-1.5 text-xs font-bold text-sky-700 shadow-2xs transition hover:bg-sky-50 disabled:opacity-60"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
+                isOnlineReady
+                  ? 'border-sky-200 bg-white text-sky-700 shadow-2xs hover:bg-sky-50 disabled:opacity-60'
+                  : 'cursor-not-allowed border-dashed border-slate-200 bg-slate-100/80 text-slate-400'
+              }`}
             >
               {expandingConcept ? (
                 <>
@@ -497,7 +506,7 @@ export const PrerequisiteTree: React.FC<PrerequisiteTreeProps> = ({
               ) : (
                 <>
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>AI 深度补全本考点详解</span>
+                  <span>{isOnlineReady ? 'AI 深度补全本考点详解' : 'AI 深度补全（需配 Key）'}</span>
                 </>
               )}
             </button>

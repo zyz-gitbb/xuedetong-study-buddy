@@ -611,11 +611,41 @@ function arrangeChapters(pages: string[][]): ChapterDraft[] {
 }
 
 function shorten(text: string, limit: number): string {
-  const clean = text.replace(/\s+/gu, ' ').trim();
+  const clean = text.replace(/[ \t]+/gu, ' ').replace(/\n+/gu, ' ').trim();
   if (clean.length <= limit) return clean;
-  const slice = clean.slice(0, limit - 1);
+  let cutPos = limit - 1;
+  let inMath = false;
+  let mathStart = -1;
+  for (let i = 0; i < clean.length && i < cutPos; i++) {
+    if (clean[i] === '\\' && clean[i + 1] === '$') {
+      i++;
+      continue;
+    }
+    if (clean[i] === '$') {
+      if (!inMath) {
+        inMath = true;
+        mathStart = i;
+      } else {
+        inMath = false;
+        mathStart = -1;
+      }
+    }
+  }
+  if (inMath && mathStart >= 0) {
+    const closeIdx = clean.indexOf('$', cutPos);
+    if (closeIdx >= 0 && closeIdx + 1 <= limit + 20) {
+      cutPos = closeIdx + 1;
+    } else if (mathStart > Math.floor(limit * 0.35)) {
+      cutPos = mathStart;
+    }
+  }
+  const slice = clean.slice(0, cutPos);
   const boundary = Math.max(slice.lastIndexOf('。'), slice.lastIndexOf('；'), slice.lastIndexOf('，'));
-  return boundary >= limit * 0.55 ? `${slice.slice(0, boundary + 1).trimEnd()}` : `${slice.trimEnd()}…`;
+  if (boundary >= cutPos * 0.55) {
+    const candidate = slice.slice(0, boundary + 1).trimEnd();
+    if (((candidate.match(/(?<!\\)\$/gu) ?? []).length % 2) === 0) return candidate;
+  }
+  return `${slice.trimEnd()}…`;
 }
 
 function splitStatements(text: string): string[] {
@@ -643,9 +673,127 @@ function getExcerpt(text: string): string {
 
 function inferTopic(text: string): string {
   const first = text.split(/\n|[。！？；]/u).find((line) => line.trim().length >= 2)?.trim() ?? '';
-  const clean = first.replace(/^[-*•·>\s]+|[\s:：]+$/gu, '').replace(LIST_ITEM, '');
-  const definedTerm = clean.match(/^(.{2,22}?)(?:是指|称为|定义为|：|:|是(?=一[种个类项]))/u)?.[1];
-  return shorten(definedTerm ?? clean.split(/[，、,]/u)[0], 24);
+  const clean = first.replace(/^[-*•·>\s#]+|[\s:：]+$/gu, '').replace(LIST_ITEM, '');
+  const colonTerm = clean.match(/^([^，,。！？；：:]{2,16}?)\s*[:：]/u)?.[1]?.trim();
+  if (colonTerm) return shorten(colonTerm, 18);
+  const definedTerm = clean.match(/^(.{2,16}?)(?:是指|称为|定义为|又称为|表示|是(?=一[种个类项]|用来))/u)?.[1]?.trim();
+  if (definedTerm && !/[，,。]/.test(definedTerm)) return shorten(definedTerm, 18);
+  // Extract named academic concepts / laws / theorems / formulas (e.g., 链式法则, 求导法则, 导数定义, 洛必达法则)
+  const namedConcept = clean.match(
+    /([\p{Script=Han}A-Za-z0-9]{1,8}(?:求导法则|链式法则|乘积法则|中值定理|泰勒公式|环路定理|高斯定理|法则|定理|公式|定义|性质|条件|原理|方法|规则|方程|变换|分布|积分|导数|极限|向量|矩阵))/u,
+  )?.[1];
+  if (namedConcept && namedConcept.length >= 2 && namedConcept.length <= 14) {
+    return namedConcept;
+  }
+  return shorten(clean.split(/[，、,]/u)[0], 18);
+}
+
+/**
+ * Smart segmentation for concise pasted study notes (e.g., 50-1200 chars without slide markers)
+ * so short multi-line or multi-sentence notes cleanly extract distinct concepts like
+ * 「导数定义」「求导法则」「链式法则」 instead of collapsing into a single blob.
+ */
+function splitConciseNotesIntoChapters(rawText: string, fallbackTitle: string): ChapterDraft[] {
+  const normalizedLines = rawText
+    .split(/\r\n?|\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !isMetadataLine(line));
+
+  if (normalizedLines.length === 0) return [];
+
+  // 1. Group lines by explicit bullet / numbered / "Term: ..." / markdown heading boundaries
+  const segments: Array<{ title?: string; lines: string[] }> = [];
+  for (const rawLine of normalizedLines) {
+    const cleanLine = rawLine.replace(/^(?:[•·●▪◦‣]+\s*|[-*–—]+\s+)/u, '').trim();
+    if (!cleanLine) continue;
+    const explicitHeading = getHeading(cleanLine);
+    const colonMatch = cleanLine.match(/^(?:[（(]?\d+[)）、．.]\s*)?([^，,。！？；：:]{2,16}?)\s*[:：]\s*(.*)$/u);
+    const isNumberedOrBullet = LIST_ITEM.test(cleanLine) || /^[-*•·●▪]\s+/.test(rawLine);
+
+    if (explicitHeading) {
+      segments.push({ title: explicitHeading, lines: [] });
+    } else if (colonMatch) {
+      const term = colonMatch[1].replace(/^#{1,6}\s+/u, '').trim();
+      segments.push({ title: shorten(term, 18), lines: [cleanLine] });
+    } else if (isNumberedOrBullet) {
+      const stripped = cleanLine.replace(LIST_ITEM, '').trim();
+      segments.push({ title: inferTopic(stripped), lines: [stripped] });
+    } else if (segments.length > 0 && segments[segments.length - 1].lines.length === 0) {
+      segments[segments.length - 1].lines.push(cleanLine);
+    } else {
+      segments.push({ title: inferTopic(cleanLine), lines: [cleanLine] });
+    }
+  }
+
+  // Filter out empty heading-only stubs by folding them into next segment
+  const resolved: ChapterDraft[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const body = seg.lines.join('\n').trim();
+    if (!body && seg.title && segments[i + 1]) {
+      segments[i + 1].title = seg.title;
+      continue;
+    }
+    const text = body || seg.title || '';
+    if (text.replace(/[^\p{L}\p{N}]/gu, '').length < 6) continue;
+    resolved.push({
+      title: seg.title || inferTopic(text),
+      text,
+      priority: 2,
+      bodyLength: text.replace(/[^\p{L}\p{N}]/gu, '').length,
+    });
+  }
+
+  // 2. If pasted text was a single continuous paragraph with multiple distinct sentences (。/；), split by sentence topics!
+  if (resolved.length <= 1) {
+    const fullText = normalizedLines.join('\n');
+    const sentences = fullText
+      .split(/(?<=[。！？；!?;])|\n+/u)
+      .map((s) => s.trim())
+      .filter((s) => s.replace(/[^\p{L}\p{N}]/gu, '').length >= 8);
+
+    if (sentences.length >= 2) {
+      const groupedByTopic: ChapterDraft[] = [];
+      for (const sentence of sentences) {
+        const topic = inferTopic(sentence);
+        const normTopic = topic.replace(/\s+/gu, '').toLowerCase();
+        const prev = groupedByTopic[groupedByTopic.length - 1];
+        if (prev && prev.title && prev.title.replace(/\s+/gu, '').toLowerCase() === normTopic) {
+          prev.text = `${prev.text}\n${sentence}`;
+          prev.bodyLength += sentence.replace(/[^\p{L}\p{N}]/gu, '').length;
+        } else {
+          groupedByTopic.push({
+            title: topic,
+            text: sentence,
+            priority: 2,
+            bodyLength: sentence.replace(/[^\p{L}\p{N}]/gu, '').length,
+          });
+        }
+      }
+      if (groupedByTopic.length >= 2) {
+        return groupedByTopic.slice(0, 6);
+      }
+    }
+  }
+
+  if (resolved.length >= 2) {
+    // Merge down to max 6 chapters if user pasted many short bullet lines
+    while (resolved.length > 6) {
+      let minIdx = 1;
+      for (let i = 2; i < resolved.length; i++) {
+        if (resolved[i - 1].bodyLength + resolved[i].bodyLength < resolved[minIdx - 1].bodyLength + resolved[minIdx].bodyLength) {
+          minIdx = i;
+        }
+      }
+      resolved.splice(minIdx - 1, 2, mergeChapters(resolved[minIdx - 1], resolved[minIdx]));
+    }
+    return resolved;
+  }
+
+  const singleText = normalizedLines.join('\n').trim();
+  return singleText
+    ? [{ title: fallbackTitle || inferTopic(singleText), text: singleText, priority: 1, bodyLength: singleText.length }]
+    : [];
 }
 
 interface SubTopic {
@@ -784,9 +932,21 @@ export function buildOfflineCourseFromText(params: {
 }): Course {
   const now = Date.now();
   const id = `course-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const cleanedPrimary = cleanCoursePages(params.rawText.trim(), false);
-  const cleaned = cleanedPrimary.pages.length ? cleanedPrimary : cleanCoursePages(params.rawText.trim(), true);
+  const trimmedInput = params.rawText.trim();
+  const hasPageMarkers = PAGE_MARKER.test(trimmedInput) || /^---\s*第\s*\d+\s*页\s*---$/mu.test(trimmedInput);
+  const cleanedPrimary = cleanCoursePages(trimmedInput, false);
+  const cleaned = cleanedPrimary.pages.length ? cleanedPrimary : cleanCoursePages(trimmedInput, true);
   let chapters = arrangeChapters(cleaned.pages);
+
+  // For concise pasted study notes (no PPT/PDF page markers) where slide-based chaptering collapsed into 0-1 blob,
+  // use line/sentence topic splitting so distinct rules & concepts are extracted cleanly with preserved newlines!
+  if (!hasPageMarkers && (chapters.length <= 1 || trimmedInput.length <= 1_200)) {
+    const conciseChapters = splitConciseNotesIntoChapters(trimmedInput, params.title.trim());
+    if (conciseChapters.length > chapters.length || chapters.length === 0) {
+      chapters = conciseChapters;
+    }
+  }
+
   if (chapters.length === 0 && cleaned.pages.length > 0) {
     const combined = cleaned.pages.map((p) => p.join('\n')).join('\n\n').trim();
     if (combined) {
@@ -807,10 +967,12 @@ export function buildOfflineCourseFromText(params: {
     const rawTitle = (chapter.title ?? topic ?? `第 ${order} 节`).replace(/\s{2,}/gu, ' ').trim();
     const title = shorten(rawTitle || `第 ${order} 节`, 32);
 
-    const blocks = chapter.text
-      .split(/\n\s*\n/u)
+    const rawBlocks = chapter.text.includes('\n\n')
+      ? chapter.text.split(/\n\s*\n/u)
+      : [chapter.text];
+    const blocks = rawBlocks
       .map((b) => b.trim())
-      .filter((b) => b.length >= 8)
+      .filter((b) => b.length >= 6)
       .slice(0, 18)
       .map((content, blockIndex) => ({
         id: `${sectionId}-block-${blockIndex + 1}`,
@@ -935,8 +1097,8 @@ export function buildOfflineCourseFromText(params: {
     while (distractors.length < 2) {
       distractors.push(
         distractors.length === 0
-          ? `与输入信号、控制引脚或基准参数无关，输出结果保持恒定不变。`
-          : `仅适用于纯理论推导，在实际接口电路与程序控制中无需考虑该特性。`,
+          ? `与题设条件、适用范围或核心公式无关，结论在任意情形下均恒定不变。`
+          : `只需死记最终结论即可，中间适用前提与边界条件在解题中可全部忽略。`,
       );
     }
 

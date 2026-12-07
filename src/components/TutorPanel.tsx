@@ -11,6 +11,7 @@ import {
   User,
   Trash2,
   GitBranch,
+  KeyRound,
 } from 'lucide-react';
 import { ChatMessage, Course, TutorMode } from '../types';
 import { MathText } from './MathText';
@@ -29,6 +30,7 @@ interface TutorPanelProps {
   onCiteClick: (sectionId: string) => void;
   onJumpPrereq: (conceptId: string, sectionId?: string) => void;
   onSaveAnswerAsCard: (message: ChatMessage, previousQuestion: string) => void;
+  onOpenSettings?: () => void;
 }
 
 export const TutorPanel: React.FC<TutorPanelProps> = ({
@@ -36,6 +38,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   messages,
   mode,
   isGenerating,
+  isOnlineReady,
   activeSectionId,
   onChangeMode,
   onSendMessage,
@@ -43,6 +46,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onCiteClick,
   onJumpPrereq,
   onSaveAnswerAsCard,
+  onOpenSettings,
 }) => {
   const [input, setInput] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -99,9 +103,21 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="hidden text-xs text-slate-400 sm:inline">
-            {mode === 'direct' ? '直接讲口诀与避坑重点' : '一步步反问引导你自己想通'}
-          </span>
+          {!isOnlineReady && onOpenSettings ? (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="当前为离线演示模式，仅覆盖本课内置考点；点击配置免费 AI Key 解锁任意提问"
+              className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50/90 px-2.5 py-1 text-[11px] font-bold text-sky-700 transition-colors hover:bg-sky-100"
+            >
+              <KeyRound className="h-3 w-3" />
+              <span>离线仅限本课 {course.concepts.length} 考点 · 配 Key 解锁</span>
+            </button>
+          ) : (
+            <span className="hidden text-xs text-slate-400 sm:inline">
+              {mode === 'direct' ? '直接讲口诀与避坑重点' : '一步步反问引导你自己想通'}
+            </span>
+          )}
           {messages.length > 0 && (
             <button
               type="button"
@@ -184,50 +200,65 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                   {!isUser && msg.content && (
                     <div className="flex flex-wrap items-center gap-2 px-1">
-                      {msg.citedSectionId && msg.citedSectionTitle && (
-                        <button
-                          type="button"
-                          onClick={() => onCiteClick(msg.citedSectionId!)}
-                          className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
-                        >
-                          <Paperclip className="h-3 w-3" />
-                          <span>定位原文：{msg.citedSectionTitle}</span>
-                        </button>
-                      )}
+                      {msg.isFallbackNotice ? (
+                        onOpenSettings && !isOnlineReady && (
+                          <button
+                            type="button"
+                            onClick={onOpenSettings}
+                            className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 px-3 py-1 text-[11px] font-bold text-white shadow-2xs transition-colors hover:from-sky-600 hover:to-indigo-600"
+                          >
+                            <KeyRound className="h-3 w-3" />
+                            <span>去右上角配置 AI Key 解锁自由提问</span>
+                          </button>
+                        )
+                      ) : (
+                        <>
+                          {msg.citedSectionId && msg.citedSectionTitle && (
+                            <button
+                              type="button"
+                              onClick={() => onCiteClick(msg.citedSectionId!)}
+                              className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
+                            >
+                              <Paperclip className="h-3 w-3" />
+                              <span>定位原文：{msg.citedSectionTitle}</span>
+                            </button>
+                          )}
 
-                      {msg.relatedConceptId && (
-                        <button
-                          type="button"
-                          onClick={() => onJumpPrereq(msg.relatedConceptId!, msg.citedSectionId)}
-                          className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
-                        >
-                          <GitBranch className="h-3 w-3" />
-                          <span>拆前置</span>
-                        </button>
-                      )}
+                          {msg.relatedConceptId && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpPrereq(msg.relatedConceptId!, msg.citedSectionId)}
+                              className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
+                            >
+                              <GitBranch className="h-3 w-3" />
+                              <span>拆前置</span>
+                            </button>
+                          )}
 
-                      <button
-                        type="button"
-                        disabled={msg.savedAsCard}
-                        onClick={() => onSaveAnswerAsCard(msg, prevUserMsg)}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
-                          msg.savedAsCard
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
-                        }`}
-                      >
-                        {msg.savedAsCard ? (
-                          <>
-                            <Check className="h-3 w-3" />
-                            <span>已存闪卡</span>
-                          </>
-                        ) : (
-                          <>
-                            <BookmarkPlus className="h-3 w-3" />
-                            <span>转闪卡</span>
-                          </>
-                        )}
-                      </button>
+                          <button
+                            type="button"
+                            disabled={msg.savedAsCard}
+                            onClick={() => onSaveAnswerAsCard(msg, prevUserMsg)}
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                              msg.savedAsCard
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+                            }`}
+                          >
+                            {msg.savedAsCard ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>已存闪卡</span>
+                              </>
+                            ) : (
+                              <>
+                                <BookmarkPlus className="h-3 w-3" />
+                                <span>转闪卡</span>
+                              </>
+                            )}
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
 

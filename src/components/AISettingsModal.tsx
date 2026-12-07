@@ -26,6 +26,8 @@ export interface ProviderPresetOption {
   baseUrl: string;
   defaultModel: string;
   modelChoices?: string[];
+  freeModelChoices?: boolean;
+  modelChoicesLabel?: string;
   hint: string;
   keyUrl?: string;
   keyGuide?: string;
@@ -203,16 +205,25 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-      <div className="animate-fade-up max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border border-white/80 bg-white shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 引擎与本地数据设置"
+        onClick={(e) => e.stopPropagation()}
+        className="animate-fade-up flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-white/80 bg-white shadow-2xl"
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-sky-50 via-white to-emerald-50 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-sm">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 bg-gradient-to-r from-sky-50 via-white to-emerald-50 px-5 py-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-emerald-500 text-white shadow-sm">
               <Cpu className="h-4 w-4" />
             </div>
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900">AI 引擎与本地数据设置</h3>
+            <div className="min-w-0">
+              <h3 className="truncate text-base font-extrabold text-slate-900">AI 引擎与本地数据设置</h3>
               <p className="text-xs text-slate-500">
                 支持零配置离线完整演示，也可一键接入国内免费/低价大模型 API
               </p>
@@ -221,13 +232,15 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+            aria-label="关闭设置弹窗"
+            className="shrink-0 rounded-xl p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="space-y-5 p-6">
+        <form onSubmit={handleSave} className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
           {/* Provider Grid */}
           <div className="space-y-2.5">
             <label className="text-xs font-extrabold text-slate-700">选择推理引擎模式</label>
@@ -417,22 +430,66 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                     placeholder="可直接输入，或点击右上角「拉取上游模型」点选"
                     className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 outline-none focus:border-emerald-400"
                   />
-                  {activePreset?.modelChoices && activePreset.modelChoices.length > 1 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {activePreset.modelChoices.map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => applyModelChoice(m)}
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold transition ${
-                            draft.model === m
-                              ? 'bg-emerald-500 text-white'
-                              : 'bg-white text-slate-500 border border-slate-200 hover:border-emerald-300 hover:text-emerald-700'
-                          }`}
-                        >
-                          {m}
-                        </button>
-                      ))}
+                  {activePreset?.modelChoices && activePreset.modelChoices.length > 0 && (
+                    <div className="mt-2 space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-500">
+                        {activePreset.freeModelChoices ? (
+                          <>
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                            <span className="text-emerald-700">
+                              {activePreset.modelChoicesLabel ?? '默认免费模型（0 元免 Token）'}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{activePreset.modelChoicesLabel ?? '常用推荐模型'}</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {activePreset.modelChoices.map((m) => {
+                          const isSelected = draft.model === m;
+                          const isDefault = m === activePreset.defaultModel;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => applyModelChoice(m)}
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold transition ${
+                                isSelected
+                                  ? 'bg-emerald-500 text-white shadow-2xs'
+                                  : activePreset.freeModelChoices
+                                    ? 'border border-emerald-200/90 bg-emerald-50/75 text-emerald-800 hover:border-emerald-400 hover:bg-emerald-100/75'
+                                    : 'border border-slate-200 bg-white text-slate-600 hover:border-emerald-300 hover:text-emerald-700'
+                              }`}
+                            >
+                              <span>{m}</span>
+                              {isDefault && (
+                                <span
+                                  className={`rounded-full px-1.5 py-0.2 text-[9px] font-extrabold ${
+                                    isSelected
+                                      ? 'bg-white/25 text-white'
+                                      : activePreset.freeModelChoices
+                                        ? 'bg-emerald-200/80 text-emerald-900'
+                                        : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {activePreset.freeModelChoices ? '默认免费' : '默认'}
+                                </span>
+                              )}
+                              {!isDefault && activePreset.freeModelChoices && (
+                                <span
+                                  className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
+                                    isSelected
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-white text-emerald-700'
+                                  }`}
+                                >
+                                  免费
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -689,17 +746,19 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
             </div>
           </div>
 
-          <div className="flex justify-end gap-2.5 border-t border-slate-100 pt-3">
+          </div>
+
+          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-slate-100 bg-slate-50/75 px-5 py-3.5 sm:px-6">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-2xl border border-slate-200 px-4 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+              className="shrink-0 rounded-2xl border border-slate-200 bg-white px-4 py-2 text-sm font-bold whitespace-nowrap text-slate-600 hover:bg-slate-50"
             >
               取消
             </button>
             <button
               type="submit"
-              className="rounded-2xl bg-gradient-to-r from-sky-500 to-teal-500 px-6 py-2 text-sm font-bold text-white shadow-md shadow-sky-500/20 hover:from-sky-600 hover:to-teal-600"
+              className="shrink-0 rounded-2xl bg-gradient-to-r from-sky-500 to-teal-500 px-6 py-2 text-sm font-bold whitespace-nowrap text-white shadow-md shadow-sky-500/20 hover:from-sky-600 hover:to-teal-600"
             >
               保存设置
             </button>

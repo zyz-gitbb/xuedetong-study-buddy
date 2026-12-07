@@ -112,6 +112,7 @@ export interface ChatMessage {
   relatedConceptId?: string;
   suggestedFollowUps?: string[];
   savedAsCard?: boolean;
+  isFallbackNotice?: boolean;
   timestamp: number;
 }
 
@@ -130,6 +131,8 @@ export interface Course {
   rawSourceText?: string;
   aiEnriched?: boolean;
   lastEnrichError?: string;
+  baselineQuizAccuracy?: number;
+  baselineQuizSampleSize?: number;
   createdAt: number;
   sections: CourseSection[];
   concepts: ConceptNode[];

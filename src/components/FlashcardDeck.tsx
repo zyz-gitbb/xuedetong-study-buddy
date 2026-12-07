@@ -14,6 +14,7 @@ import {
 import { Course, Flashcard } from '../types';
 import { MathText } from './MathText';
 import { ACCENT_PALETTES } from './theme';
+import { isFlashcardPending } from '../services/sm2';
 
 interface FlashcardDeckProps {
   course: Course;
@@ -42,8 +43,13 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
 
   const palette = ACCENT_PALETTES[course.accent] || ACCENT_PALETTES.sky;
 
+  const pendingCount = useMemo(
+    () => course.flashcards.filter(isFlashcardPending).length,
+    [course.flashcards]
+  );
+
   const filteredCards = useMemo(() => {
-    if (filter === 'due') return course.flashcards.filter((c) => c.status !== 'mastered');
+    if (filter === 'due') return course.flashcards.filter(isFlashcardPending);
     if (filter === 'custom') {
       return course.flashcards.filter(
         (c) =>
@@ -141,7 +147,7 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
               { id: 'all', label: `全部 (${course.flashcards.length})` },
               {
                 id: 'due',
-                label: `待复习 (${course.flashcards.filter((c) => c.status !== 'mastered').length})`,
+                label: `待复习 (${pendingCount})`,
               },
               { id: 'custom', label: '错题与收藏' },
             ] as const
@@ -291,39 +297,53 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
               tabIndex={0}
               className="card-perspective relative cursor-pointer select-none"
             >
-              <div className={`card-inner-3d relative min-h-[340px] w-full ${flipped ? 'is-flipped' : ''}`}>
-                {/* Front */}
-                <div className="card-face absolute inset-0 flex flex-col justify-between rounded-[32px] border border-white bg-white/95 p-7 shadow-xl shadow-sky-900/5 sm:p-9">
-                  <div className="flex items-center justify-between">
-                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${palette.pillBg} ${palette.pillText}`}>
+              <div className={`card-inner-3d relative min-h-[370px] w-full sm:min-h-[350px] ${flipped ? 'is-flipped' : ''}`}>
+                {/* Front — 3-Zone Flex Prevents Top Badge Clipping on Long Content */}
+                <div className="card-face absolute inset-0 flex flex-col overflow-hidden rounded-[32px] border border-white bg-white/95 p-5 shadow-xl shadow-sky-900/5 sm:p-8">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2">
+                    <span className={`max-w-[68%] truncate rounded-full px-3 py-1 text-xs font-bold ${palette.pillBg} ${palette.pillText}`}>
                       {activeCard.tag}
                     </span>
-                    <span className="text-xs font-semibold text-slate-500">
-                      {activeCard.status === 'mastered' ? '✓ 已掌握' : '待记忆'}
+                    <span
+                      className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-bold whitespace-nowrap ${
+                        activeCard.status === 'mastered'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : activeCard.status === 'hard'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {activeCard.status === 'mastered'
+                        ? '✓ 已掌握'
+                        : activeCard.status === 'hard'
+                          ? '待巩固'
+                          : '待记忆'}
                     </span>
                   </div>
 
-                  <div className="my-auto py-6 text-center text-xl font-extrabold leading-relaxed text-slate-900 sm:text-2xl">
-                    <MathText text={activeCard.front} />
+                  <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto py-3">
+                    <div className="max-h-full w-full text-center text-lg font-extrabold leading-relaxed text-slate-900 sm:text-2xl">
+                      <MathText text={activeCard.front} />
+                    </div>
                   </div>
 
-                  <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-sky-600">
-                    <RotateCw className="h-3.5 w-3.5" />
+                  <div className="flex shrink-0 items-center justify-center gap-1.5 pt-2 text-xs font-bold text-sky-600">
+                    <RotateCw className="h-3.5 w-3.5 shrink-0" />
                     <span>点击卡片或按</span>
                     <kbd className="kbd-cap">Space</kbd>
                     <span>翻看答案</span>
                   </div>
                 </div>
 
-                {/* Back */}
-                <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between overflow-y-auto rounded-[32px] border border-emerald-200/80 bg-gradient-to-br from-white via-emerald-50/35 to-sky-50/40 p-7 shadow-xl shadow-emerald-900/5 sm:p-9">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-extrabold text-emerald-700">答案与口诀</span>
-                    <span className="text-xs text-slate-500">再次点击翻回</span>
+                {/* Back — Pinned Header & Footer + Scrollable Middle */}
+                <div className="card-face card-face-back absolute inset-0 flex flex-col overflow-hidden rounded-[32px] border border-emerald-200/80 bg-gradient-to-br from-white via-emerald-50/35 to-sky-50/40 p-5 shadow-xl shadow-emerald-900/5 sm:p-8">
+                  <div className="flex shrink-0 items-center justify-between gap-2 pb-2">
+                    <span className="text-xs font-extrabold whitespace-nowrap text-emerald-700">答案与口诀</span>
+                    <span className="shrink-0 text-xs font-semibold whitespace-nowrap text-slate-500">再次点击翻回</span>
                   </div>
 
-                  <div className="my-auto space-y-4 py-4">
-                    <div className="text-base leading-relaxed text-slate-800">
+                  <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto py-2 pr-1">
+                    <div className="text-sm leading-relaxed text-slate-800 sm:text-base">
                       <MathText text={activeCard.back} />
                     </div>
 
@@ -348,7 +368,7 @@ export const FlashcardDeck: React.FC<FlashcardDeckProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-slate-500">
+                  <div className="flex shrink-0 items-center justify-center gap-1.5 pt-2 text-[11px] font-semibold text-slate-500">
                     <span>点下方评价掌握度，快捷键</span>
                     <kbd className="kbd-cap">1</kbd>
                     <kbd className="kbd-cap">2</kbd>

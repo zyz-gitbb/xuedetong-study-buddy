@@ -5,6 +5,7 @@ import {
   BookmarkPlus,
   StickyNote,
   Plus,
+  X,
 } from 'lucide-react';
 import { Course, CourseSection, SectionBlock } from '../types';
 import { MathText } from './MathText';
@@ -19,6 +20,7 @@ interface CourseReaderProps {
   onJumpToPrereq: (conceptId: string, sectionId: string) => void;
   onSaveBlockAsCard: (block: SectionBlock, section: CourseSection) => void;
   onAddUserNote: (sectionId: string, note: string) => void;
+  onClose?: () => void;
 }
 
 export const CourseReader: React.FC<CourseReaderProps> = ({
@@ -29,6 +31,7 @@ export const CourseReader: React.FC<CourseReaderProps> = ({
   onAskAboutBlock,
   onSaveBlockAsCard,
   onAddUserNote,
+  onClose,
 }) => {
   const [noteInput, setNoteInput] = useState('');
   const sectionCardRef = useRef<HTMLDivElement | null>(null);
@@ -54,15 +57,26 @@ export const CourseReader: React.FC<CourseReaderProps> = ({
   };
 
   return (
-    <aside className="flex h-full flex-col overflow-hidden rounded-[28px] border border-slate-200/70 bg-white shadow-md shadow-sky-900/5">
+    <aside className="flex max-h-[46vh] flex-col overflow-hidden rounded-[28px] border border-slate-200/70 bg-white shadow-md shadow-sky-900/5 lg:h-full lg:max-h-none">
       {/* Clean Header */}
-      <div className="border-b border-slate-100 px-5 py-4">
-        <div className="flex items-center justify-between">
+      <div className="shrink-0 border-b border-slate-100 px-5 py-3.5 sm:py-4">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-extrabold text-slate-800">
             <BookOpen className="h-4 w-4 text-sky-600" />
             <span>原课件对照</span>
+            <span className="text-xs font-semibold text-slate-400">· 共 {course.sections.length} 讲</span>
           </div>
-          <span className="text-xs font-semibold text-slate-400">共 {course.sections.length} 讲</span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              title="收起原课件面板"
+              className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-bold text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>收起</span>
+            </button>
+          )}
         </div>
 
         <div className="mt-3 flex gap-1.5 overflow-x-auto pb-0.5">

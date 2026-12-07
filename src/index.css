@@ -10,6 +10,7 @@
   html {
     font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
     scroll-behavior: smooth;
+    scroll-padding-top: 24px;
   }
 
   body {
@@ -142,12 +143,18 @@
 
 /* KaTeX polish */
 .katex-display {
-  margin: 0.5rem 0 !important;
+  margin: 0.35rem 0 !important;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 0.25rem 0;
+  padding: 0.35rem 0.125rem;
 }
 
 .katex {
   font-size: 1.04em;
+}
+
+@media (max-width: 640px) {
+  .katex-display .katex {
+    font-size: 0.96em;
+  }
 }

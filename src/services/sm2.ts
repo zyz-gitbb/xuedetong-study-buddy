@@ -41,9 +41,12 @@ function ratio(count: number, total: number): number {
   return total > 0 ? count / total : 0;
 }
 
+export function isFlashcardPending(card: Flashcard): boolean {
+  return card.status !== 'mastered';
+}
+
 export function calculateCourseAnalytics(course: Course) {
   const { concepts, flashcards, quizzes } = course;
-  const now = Date.now();
   const masteredConcepts = concepts.filter(({ mastery }) => mastery === 'mastered').length;
   const learningConcepts = concepts.filter(({ mastery }) => mastery === 'learning').length;
   const masteredFlashcards = flashcards.filter(({ status }) => status === 'mastered').length;
@@ -73,7 +76,7 @@ export function calculateCourseAnalytics(course: Course) {
     learningConcepts,
     weakConcepts: concepts.length - masteredConcepts - learningConcepts,
     totalConcepts: concepts.length,
-    dueFlashcards: flashcards.filter(({ nextReviewAt }) => nextReviewAt <= now).length,
+    dueFlashcards: flashcards.filter(isFlashcardPending).length,
     masteredFlashcards,
     totalFlashcards: flashcards.length,
     quizAttempted,
@@ -92,10 +95,16 @@ export function recomputeConceptMastery(course: Course, conceptId: string): Mast
   const quizResults = course.quizzes.filter((quiz) => quiz.conceptId === conceptId && quiz.lastResult !== undefined);
   const reviewedCards = course.flashcards.filter((card) => card.conceptId === conceptId && card.status !== 'new');
   const correct = quizResults.filter(({ lastResult }) => lastResult === 'correct').length;
+  const wrong = quizResults.filter(({ lastResult }) => lastResult === 'wrong').length;
   const mastered = reviewedCards.filter(({ status }) => status === 'mastered').length;
+  const hasAgainCard = reviewedCards.some(({ status }) => status === 'again');
   const { total, understood } = countPrerequisiteProgress(concept.prerequisites);
 
   if (quizResults.length === 0 && reviewedCards.length === 0 && understood === 0) return concept.mastery;
+  // Preserve explicit user-marked mastery unless a wrong quiz answer or 'again' card reveals a real gap
+  if (concept.mastery === 'mastered' && wrong === 0 && !hasAgainCard) {
+    return 'mastered';
+  }
   if ((correct > 0 || mastered > 0) && correct === quizResults.length
     && mastered === reviewedCards.length && understood === total) return 'mastered';
   if (correct > 0 || mastered > 0 || understood > 0 || reviewedCards.some(({ status }) => status === 'hard')) {

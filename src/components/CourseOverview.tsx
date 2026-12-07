@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   GitBranch,
   Target,
@@ -13,6 +13,11 @@ import {
   Info,
   KeyRound,
   Trash2,
+  Calendar,
+  Clock,
+  TrendingUp,
+  PlayCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { ConceptNode, Course, WorkbenchTab } from '../types';
 import { ACCENT_PALETTES, MASTERY_META, resolveCourseIconColor } from './theme';
@@ -39,36 +44,66 @@ export interface OverviewAnalytics {
 interface CourseOverviewProps {
   course: Course;
   analytics: OverviewAnalytics;
+  examDate: string;
   isOnlineReady?: boolean;
   isReEnriching?: boolean;
+  onChangeExamDate: (dateStr: string) => void;
   onNavigate: (tab: WorkbenchTab, opts?: { conceptId?: string; sectionId?: string; prompt?: string }) => void;
   onToggleMastery: (conceptId: string) => void;
   onOpenImport: () => void;
+  onOpenTour: () => void;
   onOpenSettings?: () => void;
   onOpenOrganizer?: () => void;
   onDeleteAllPresets?: () => void;
   onReEnrichCourse?: () => void;
 }
 
+function computeDaysUntilExam(dateStr: string): number {
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return 14;
+  const target = new Date(parts[0], parts[1] - 1, parts[2]);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.round((target.getTime() - today.getTime()) / 86_400_000));
+}
+
+function compactConceptLabel(title: string): string {
+  const short = title.split(/[与和及、：:（(]/)[0].trim();
+  return short.length >= 2 && short.length <= 10 ? short : title.slice(0, 8);
+}
+
 export const CourseOverview: React.FC<CourseOverviewProps> = ({
   course,
   analytics,
+  examDate,
   isOnlineReady = false,
   isReEnriching = false,
+  onChangeExamDate,
   onNavigate,
   onToggleMastery,
   onOpenImport,
+  onOpenTour,
   onOpenSettings,
   onOpenOrganizer,
   onDeleteAllPresets,
   onReEnrichCourse,
 }) => {
+  const [editingDate, setEditingDate] = useState(false);
   const palette = ACCENT_PALETTES[course.accent] || ACCENT_PALETTES.sky;
   const iconColor = resolveCourseIconColor(course);
   const ringRadius = 42;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const strokeDashoffset = ringCircumference * (1 - analytics.readinessScore / 100);
   const firstWeak = analytics.weakestConcepts[0] || course.concepts[0];
+  const daysLeft = computeDaysUntilExam(examDate);
+  const unansweredQuizCount = Math.max(0, course.quizzes.length - analytics.quizAttempted);
+  const planQuizTarget = Math.min(5, unansweredQuizCount > 0 ? unansweredQuizCount : Math.min(5, course.quizzes.length));
+  const planCardTarget = Math.min(8, analytics.dueFlashcards > 0 ? analytics.dueFlashcards : analytics.totalFlashcards);
+  const weakShortName = firstWeak ? compactConceptLabel(firstWeak.title) : '核心考点';
+  const baselineAcc = course.baselineQuizAccuracy;
+  const accuracyDelta = baselineAcc !== undefined && analytics.quizAttempted > 0
+    ? analytics.quizAccuracy - baselineAcc
+    : null;
 
   const guideSteps: {
     num: string;
@@ -126,7 +161,7 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
               </p>
             </div>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!isOnlineReady && onOpenSettings && (
               <button
                 type="button"
@@ -228,6 +263,15 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
                 <span>或导入我自己的课件</span>
               </button>
 
+              <button
+                type="button"
+                onClick={onOpenTour}
+                className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200/80 bg-indigo-50/75 px-3.5 py-2 text-xs font-bold text-indigo-700 transition-colors hover:bg-indigo-100/80"
+              >
+                <PlayCircle className="h-4 w-4" />
+                <span>1 分钟功能演示</span>
+              </button>
+
               {!course.isPreset && course.aiEnriched && onReEnrichCourse && (
                 <button
                   type="button"
@@ -289,6 +333,160 @@ export const CourseOverview: React.FC<CourseOverviewProps> = ({
               <span>待刷卡 <strong className="text-teal-600">{analytics.dueFlashcards}</strong></span>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Daily Sprint Dashboard: Exam Countdown + 20-Min Plan + Before/After Accuracy */}
+      <section className="grid divide-y divide-slate-100 overflow-hidden rounded-3xl border border-slate-200/70 bg-white shadow-sm md:grid-cols-3 md:divide-x md:divide-y-0">
+        {/* 1. Exam Countdown */}
+        <div className="flex flex-col justify-between gap-2.5 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-sky-700">
+              <Calendar className="h-3.5 w-3.5 text-sky-500" />
+              <span>期末倒计时</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setEditingDate((prev) => !prev)}
+              className="text-[11px] font-bold text-slate-400 transition-colors hover:text-sky-700"
+            >
+              {editingDate ? '收起' : '调整日期'}
+            </button>
+          </div>
+
+          {editingDate ? (
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={examDate}
+                onChange={(e) => {
+                  if (e.target.value) {
+                    onChangeExamDate(e.target.value);
+                    setEditingDate(false);
+                  }
+                }}
+                className="w-full rounded-xl border border-sky-200 bg-sky-50/50 px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-sky-400 focus:bg-white"
+              />
+            </div>
+          ) : (
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-2xl font-black text-slate-900 tabular-nums">{daysLeft}</span>
+              <span className="text-xs font-bold text-slate-500">天</span>
+              <span className="ml-auto rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-700 tabular-nums">
+                目标 {examDate}
+              </span>
+            </div>
+          )}
+
+          <p className="text-[11px] leading-relaxed text-slate-500">
+            {daysLeft === 0
+              ? '今天上考场！用 3D 闪卡速刷一遍高频避坑口诀。'
+              : `每天 20 分钟稳扎稳打，考前吃透本课全部 ${analytics.totalConcepts} 个核心考点。`}
+          </p>
+        </div>
+
+        {/* 2. Today's 20-Min Sprint Plan */}
+        <div className="flex flex-col justify-between gap-2.5 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-indigo-700">
+              <Clock className="h-3.5 w-3.5 text-indigo-500" />
+              <span>今日 20 分钟计划</span>
+            </span>
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+              一键直达
+            </span>
+          </div>
+
+          <p className="text-xs font-extrabold leading-relaxed text-slate-900">
+            补「{weakShortName}」→ 测 {planQuizTarget} 题 → 刷 {planCardTarget} 卡
+          </p>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onNavigate('prereq', {
+                  conceptId: firstWeak?.id,
+                  sectionId: firstWeak?.sectionId,
+                })
+              }
+              className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50/75 px-2.5 py-1 text-[11px] font-bold text-sky-700 transition-colors hover:bg-sky-100"
+            >
+              {analytics.weakConcepts === 0 && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
+              <span>1. 补薄弱</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('quiz')}
+              className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50/75 px-2.5 py-1 text-[11px] font-bold text-indigo-700 transition-colors hover:bg-indigo-100"
+            >
+              {analytics.quizAttempted >= Math.min(3, course.quizzes.length) && (
+                <CheckCircle2 className="h-3 w-3 text-emerald-500" />
+              )}
+              <span>2. 测 {planQuizTarget} 题</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('flashcards')}
+              className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50/75 px-2.5 py-1 text-[11px] font-bold text-teal-700 transition-colors hover:bg-teal-100"
+            >
+              {analytics.dueFlashcards === 0 && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
+              <span>3. 刷 {planCardTarget} 卡</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 3. Before / After Mastery Evidence */}
+        <div className="flex flex-col justify-between gap-2.5 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-700">
+              <TrendingUp className="h-3.5 w-3.5 text-emerald-500" />
+              <span>前后测正确率对比</span>
+            </span>
+            {accuracyDelta !== null && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold tabular-nums ${
+                  accuracyDelta > 0
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : accuracyDelta === 0
+                      ? 'bg-sky-100 text-sky-700'
+                      : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {accuracyDelta > 0 ? `+${accuracyDelta}% 提升` : accuracyDelta === 0 ? '保持稳定' : '待复盘'}
+              </span>
+            )}
+          </div>
+
+          {baselineAcc !== undefined && analytics.quizAttempted > 0 ? (
+            <div className="flex items-baseline gap-2 tabular-nums">
+              <span className="text-xs font-bold text-slate-400">首测 {baselineAcc}%</span>
+              <ArrowRight className="h-3.5 w-3.5 text-slate-300" />
+              <span className="text-xl font-black text-emerald-600">当前 {analytics.quizAccuracy}%</span>
+            </div>
+          ) : analytics.quizAttempted > 0 ? (
+            <div className="flex items-baseline gap-2 tabular-nums">
+              <span className="text-xl font-black text-slate-900">{analytics.quizAccuracy}%</span>
+              <span className="text-[11px] font-semibold text-slate-500">
+                已答 {analytics.quizAttempted} 题，再答 1 题锁定首测基线
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-500">测 2 题即可记录首测基线</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('quiz')}
+                className="shrink-0 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 transition-colors hover:bg-emerald-100"
+              >
+                去首测 →
+              </button>
+            </div>
+          )}
+
+          <p className="text-[11px] font-semibold text-slate-500 tabular-nums">
+            考点已掌握 <strong className="text-slate-800">{analytics.masteredConcepts}/{analytics.totalConcepts}</strong> · 闪卡已掌握 <strong className="text-teal-700">{analytics.masteredFlashcards}/{analytics.totalFlashcards}</strong>
+          </p>
         </div>
       </section>
 
