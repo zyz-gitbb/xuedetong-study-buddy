@@ -286,11 +286,18 @@ function firstChoice(payload: unknown): Record<string, unknown> | undefined {
   return isRecord(choice) ? choice : undefined;
 }
 
+interface StreamReadResult {
+  content: string;
+  finishReason: string | null;
+  completed: boolean;
+  sawReasoning: boolean;
+}
+
 async function readEventStream(
   body: ReadableStream<Uint8Array>,
   onChunk: OnChunk,
   onActivity?: () => void,
-): Promise<string> {
+): Promise<StreamReadResult> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
@@ -298,6 +305,7 @@ async function readEventStream(
   let content = '';
   let sawReasoning = false;
   let completed = false;
+  let finishReason: string | null = null;
 
   function dispatchEvent() {
     if (!dataLines.length) return;
@@ -311,6 +319,9 @@ async function readEventStream(
     const payload = parseJson(data);
     if (!isRecord(payload) || payload.error) throw new Error('流式响应格式有误。');
     const choice = firstChoice(payload);
+    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
     const delta = choice?.delta;
     if (isRecord(delta) && typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
       sawReasoning = true;
@@ -356,11 +367,79 @@ async function readEventStream(
       if (sawReasoning) err.reasoningExhausted = true;
       throw err;
     }
-    return content;
+    return { content, finishReason, completed, sawReasoning };
+  } catch (err) {
+    if (content.trim() && err instanceof Error) {
+      (err as Error & { partialContent?: string }).partialContent = content;
+    }
+    throw err;
   } finally {
     void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+}
+
+function isHeavyOrThinkingModel(modelName: string): boolean {
+  const m = modelName.trim();
+  if (/(?:reasoner|thinking|qwq|deepseek-r1|\bo[134](?:-|$))/iu.test(m)) return true;
+  if (/(?:flash|turbo|mini|lite)/iu.test(m)) return false;
+  return /(?:max|qwen-?3|glm-4\.[5-9]|glm-5|glm-z1)/iu.test(m);
+}
+
+function isPureReasoningModel(modelName: string): boolean {
+  return /(?:reasoner|thinking|qwq|deepseek-r1|\bo[134](?:-|$))/iu.test(modelName.trim());
+}
+
+export function hasUnclosedTrailingSyntax(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return false;
+
+  // 1. Unclosed fenced code block
+  const fenceMatches = trimmed.match(/```/gu);
+  if (fenceMatches && fenceMatches.length % 2 === 1) return true;
+
+  // 2. Unclosed block math $$...$$
+  const blockMathMatches = trimmed.match(/(?<!\\)\$\$/gu);
+  if (blockMathMatches && blockMathMatches.length % 2 === 1) return true;
+
+  // 3. Unclosed inline math $...$ (e.g., "错看成 $\mathrm{")
+  const withoutBlockMath = trimmed.replace(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$/gu, '');
+  const singleDollars = withoutBlockMath.match(/(?<!\\)\$/gu);
+  if (singleDollars && singleDollars.length % 2 === 1) return true;
+
+  // 4. Cut off right inside a LaTeX command or opening brace (e.g. "\mathrm{", "\frac{1}{", "\")
+  if (/\\(?:[a-zA-Z]+)?\{?$/u.test(trimmed)) return true;
+
+  return false;
+}
+
+export function mergeContinuation(prefix: string, rawContinuation: string): string {
+  if (!rawContinuation) return prefix;
+  let suffix = rawContinuation;
+  // Strip polite continuation preamble if the model ignored "do not repeat"
+  suffix = suffix.replace(/^(?:好的[，,。]?\s*(?:我)?(?:接着|继续)(?:刚才的内容)?(?:补充|写完|说明)[：:\n]*)/u, '');
+  if (/[a-zA-Z0-9\\{_$]$/u.test(prefix)) {
+    suffix = suffix.replace(/^(?:\.{3}|…+)\s*/u, '');
+  }
+  if (!suffix) return prefix;
+
+  // Deduplicate minor trailing-prefix / leading-suffix overlap (up to 80 chars)
+  const maxOverlap = Math.min(prefix.length, suffix.length, 80);
+  for (let len = maxOverlap; len >= 4; len--) {
+    if (prefix.endsWith(suffix.slice(0, len))) {
+      return prefix + suffix.slice(len);
+    }
+  }
+  // Also tolerate 1-2 trailing spaces/newlines before repeated overlap
+  const trimmedPrefix = prefix.trimEnd();
+  const trimmedSuffix = suffix.trimStart();
+  const maxTrimOverlap = Math.min(trimmedPrefix.length, trimmedSuffix.length, 80);
+  for (let len = maxTrimOverlap; len >= 6; len--) {
+    if (trimmedPrefix.endsWith(trimmedSuffix.slice(0, len))) {
+      return trimmedPrefix + trimmedSuffix.slice(len);
+    }
+  }
+  return prefix + suffix;
 }
 
 const ZHIPU_FREE_POOL = ['glm-4-flash-250414', 'glm-4-flash', 'glm-4.5-flash', 'glm-4.7-flash'];
@@ -381,15 +460,24 @@ interface CompletionRequestOptions {
   externalSignal?: AbortSignal;
 }
 
+interface CompletionMetaResult {
+  content: string;
+  usedModel: string;
+  finishReason?: string | null;
+  truncated?: boolean;
+}
+
 async function requestCompletionSingle(
   config: AIConfig,
   modelName: string,
   messages: CompletionMessage[],
   onChunk?: OnChunk,
   options?: CompletionRequestOptions,
-): Promise<{ content: string; usedModel: string }> {
+): Promise<CompletionMetaResult> {
   const controller = new AbortController();
   let abortReason: 'timeout' | 'stall' | 'external' | null = null;
+  const heavyModel = isHeavyOrThinkingModel(modelName);
+  const pureReasoning = isPureReasoningModel(modelName);
 
   const onExternalAbort = () => {
     abortReason = 'external';
@@ -403,13 +491,21 @@ async function requestCompletionSingle(
     }
   }
 
+  const baseHardTimeout = options?.timeoutMs ?? (heavyModel ? 120_000 : 65_000);
+  const hardTimeoutMs = heavyModel ? Math.max(baseHardTimeout, 120_000) : baseHardTimeout;
   const hardTimer = setTimeout(() => {
     if (!abortReason) abortReason = 'timeout';
     controller.abort();
-  }, options?.timeoutMs ?? 45_000);
+  }, hardTimeoutMs);
 
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
-  const stallMs = options?.stallTimeoutMs;
+  const rawStallMs = options?.stallTimeoutMs;
+  const stallMs =
+    rawStallMs !== undefined
+      ? heavyModel
+        ? Math.max(rawStallMs, 48_000)
+        : rawStallMs
+      : undefined;
   const resetStallTimer = () => {
     if (!stallMs) return;
     if (stallTimer) clearTimeout(stallTimer);
@@ -430,7 +526,8 @@ async function requestCompletionSingle(
     const isQwenOrSF =
       config.provider === 'qwen'
       || config.provider === 'siliconflow'
-      || /dashscope\.aliyuncs\.com|siliconflow\.cn/iu.test(normalizedBaseUrl);
+      || /dashscope\.aliyuncs\.com|siliconflow\.cn/iu.test(normalizedBaseUrl)
+      || /^qwen/iu.test(modelName);
 
     try {
       const payload: Record<string, unknown> = {
@@ -438,13 +535,16 @@ async function requestCompletionSingle(
         messages,
         stream: onChunk !== undefined,
       };
-      if (!options?.omitMaxTokens && options?.maxTokens) {
-        // glm-4-flash hard-caps max_tokens at 4095; non-Zhipu endpoints (esp. thinking models) need ample headroom
+      // Pure thinking/reasoning models (when thinking is not disabled) share max_tokens with hidden CoT;
+      // omitting max_tokens lets them use their full native ceiling (e.g. 32K/64K) without cutting off mid-answer.
+      const skipMaxTokensForReasoning = pureReasoning && options?.disableThinking !== true && !isZhipu;
+      if (!options?.omitMaxTokens && !skipMaxTokensForReasoning && options?.maxTokens) {
+        // glm-4-flash hard-caps max_tokens at 4095; non-Zhipu endpoints need generous headroom (>= 8192)
         payload.max_tokens = isZhipu
           ? Math.min(options.maxTokens, 3800)
           : Math.max(options.maxTokens, 8192);
       }
-      if (options?.temperature !== undefined) {
+      if (options?.temperature !== undefined && !pureReasoning) {
         payload.temperature = options.temperature;
       }
       // Zhipu Flash models do not reliably support json_object and throttle harder with constrained decoding
@@ -505,16 +605,30 @@ async function requestCompletionSingle(
         if (isZhipu && ZHIPU_FREE_POOL.includes(modelName)) {
           lastHealthyZhipuModel = modelName;
         }
-        return { content: streamed, usedModel: modelName };
+        const truncated =
+          streamed.finishReason === 'length'
+          || (!streamed.completed && streamed.finishReason !== 'stop' && streamed.finishReason !== 'eos');
+        return {
+          content: streamed.content,
+          usedModel: modelName,
+          finishReason: streamed.finishReason,
+          truncated,
+        };
       } catch (streamErr) {
+        const partialContent = (streamErr as { partialContent?: string })?.partialContent;
         if (abortReason === 'external') {
-          const err = new Error('请求已提前结束') as Error & { isExternalAbort?: boolean };
+          const err = new Error('请求已提前结束') as Error & { isExternalAbort?: boolean; partialContent?: string };
           err.isExternalAbort = true;
+          if (partialContent) err.partialContent = partialContent;
           throw err;
         }
         if (controller.signal.aborted) {
-          const err = new Error('接口流式响应超时（请稍后重试或切换模型）。') as Error & { isTimeout?: boolean };
+          const err = new Error('接口流式响应超时（请稍后重试或切换模型）。') as Error & {
+            isTimeout?: boolean;
+            partialContent?: string;
+          };
           err.isTimeout = true;
+          if (partialContent) err.partialContent = partialContent;
           throw err;
         }
         throw streamErr;
@@ -541,6 +655,7 @@ async function requestCompletionSingle(
       throw err;
     }
     const choice = firstChoice(rawBody);
+    const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
     const message = choice?.message;
     const content = isRecord(message) ? readString(message.content) : undefined;
     if (!content) {
@@ -557,7 +672,8 @@ async function requestCompletionSingle(
       lastHealthyZhipuModel = modelName;
     }
     notifyChunk(onChunk, content);
-    return { content, usedModel: modelName };
+    const truncated = finishReason === 'length';
+    return { content, usedModel: modelName, finishReason, truncated };
   } finally {
     clearTimeout(hardTimer);
     if (stallTimer) clearTimeout(stallTimer);
@@ -570,7 +686,7 @@ async function requestCompletionWithMeta(
   messages: CompletionMessage[],
   onChunk?: OnChunk,
   options?: CompletionRequestOptions,
-): Promise<{ content: string; usedModel: string }> {
+): Promise<CompletionMetaResult> {
   const primaryModel = config.model.trim();
   let candidates: string[] = [primaryModel];
   if (config.provider === 'zhipu' && ZHIPU_FREE_POOL.includes(primaryModel)) {
@@ -610,16 +726,20 @@ async function requestCompletionWithMeta(
         }
       }
 
-      // Retry once without optional flags (jsonMode / thinking / enable_thinking) if endpoint returned HTTP 400
+      // Retry once without optional flags (jsonMode / thinking / enable_thinking / max_tokens) if endpoint returned HTTP 400
       if (
         status === 400
-        && (options?.jsonMode || options?.disableThinking === true || /glm-4\.[5-9]|glm-5|glm-z1/iu.test(modelName))
+        && (options?.jsonMode
+          || options?.disableThinking === true
+          || options?.maxTokens !== undefined
+          || /glm-4\.[5-9]|glm-5|glm-z1|^qwen/iu.test(modelName))
       ) {
         try {
           return await requestCompletionSingle(config, modelName, messages, onChunk, {
             ...options,
             jsonMode: false,
             disableThinking: false,
+            omitMaxTokens: true,
           });
         } catch (retryErr) {
           if ((retryErr as { isExternalAbort?: boolean })?.isExternalAbort) throw retryErr;
@@ -677,6 +797,123 @@ async function requestCompletion(
 ): Promise<string> {
   const { content } = await requestCompletionWithMeta(config, messages, onChunk, options);
   return content;
+}
+
+/**
+ * Streams a long-form prose response (tutor answer or detailed quiz explanation) and
+ * automatically continues seamlessly (up to `maxContinuations` times) whenever the
+ * upstream model/gateway stops mid-sentence due to `finish_reason: "length"`,
+ * mid-stream disconnect, or unclosed LaTeX/code blocks (e.g. `错看成 $\mathrm{`).
+ */
+async function requestProseWithAutoContinue(params: {
+  config: AIConfig;
+  messages: CompletionMessage[];
+  onChunk?: OnChunk;
+  options?: CompletionRequestOptions;
+  maxContinuations?: number;
+}): Promise<{ content: string; usedModel: string; wasTruncated: boolean }> {
+  const { config, messages, onChunk, options, maxContinuations = 2 } = params;
+  const heavy = isHeavyOrThinkingModel(config.model);
+  const baseOpts: CompletionRequestOptions = {
+    timeoutMs: heavy ? 150_000 : 110_000,
+    stallTimeoutMs: heavy ? 48_000 : 38_000,
+    maxTokens: 4_096,
+    ...options,
+  };
+
+  let accumulated = '';
+  let usedModel = config.model.trim();
+  let needsContinue = false;
+
+  try {
+    const res = await requestCompletionWithMeta(
+      config,
+      messages,
+      (streamText) => {
+        const cleaned = stripThinkTags(streamText);
+        if (cleaned) {
+          accumulated = cleaned;
+          notifyChunk(onChunk, accumulated);
+        }
+      },
+      baseOpts,
+    );
+    const cleaned = stripThinkTags(res.content).trimEnd();
+    accumulated = cleaned || accumulated;
+    usedModel = res.usedModel;
+    needsContinue = Boolean(res.truncated) || hasUnclosedTrailingSyntax(accumulated);
+    if (accumulated) notifyChunk(onChunk, accumulated);
+  } catch (err) {
+    const partial = stripThinkTags((err as { partialContent?: string })?.partialContent ?? '').trimEnd();
+    if (partial.length >= 60) {
+      accumulated = partial;
+      needsContinue = true;
+      notifyChunk(onChunk, accumulated);
+    } else if (accumulated.trim().length >= 60) {
+      accumulated = accumulated.trimEnd();
+      needsContinue = true;
+      notifyChunk(onChunk, accumulated);
+    } else {
+      throw err;
+    }
+  }
+
+  for (let attempt = 0; attempt < maxContinuations && needsContinue && accumulated.length > 0; attempt++) {
+    const prefix = accumulated;
+    const continuationMessages: CompletionMessage[] = [
+      ...messages,
+      { role: 'assistant', content: prefix },
+      {
+        role: 'user',
+        content:
+          '你刚才的回答在中途被截断了。请直接紧接着最后一个字符无缝继续写完剩余部分：不要重复已写过的内容，不要说寒暄语，先把未闭合的公式或句子自然补全，再完整收尾。',
+      },
+    ];
+    try {
+      const contRes = await requestCompletionWithMeta(
+        config,
+        continuationMessages,
+        (chunkText) => {
+          const cleanedChunk = stripThinkTags(chunkText);
+          if (cleanedChunk) {
+            notifyChunk(onChunk, mergeContinuation(prefix, cleanedChunk));
+          }
+        },
+        {
+          ...baseOpts,
+          timeoutMs: heavy ? 110_000 : 85_000,
+          stallTimeoutMs: heavy ? 42_000 : 32_000,
+        },
+      );
+      const cleanedCont = stripThinkTags(contRes.content).trimEnd();
+      usedModel = contRes.usedModel;
+      if (!cleanedCont) {
+        needsContinue = false;
+        break;
+      }
+      const merged = mergeContinuation(prefix, cleanedCont);
+      if (merged.length <= prefix.length + 2) {
+        needsContinue = false;
+        break;
+      }
+      accumulated = merged;
+      notifyChunk(onChunk, accumulated);
+      needsContinue = Boolean(contRes.truncated) || hasUnclosedTrailingSyntax(accumulated);
+    } catch (contErr) {
+      const contPartial = stripThinkTags((contErr as { partialContent?: string })?.partialContent ?? '').trimEnd();
+      if (contPartial.length >= 20) {
+        accumulated = mergeContinuation(prefix, contPartial);
+        notifyChunk(onChunk, accumulated);
+      }
+      break;
+    }
+  }
+
+  return {
+    content: accumulated.trim(),
+    usedModel,
+    wasTruncated: needsContinue,
+  };
 }
 
 export interface UpstreamModelItem {
@@ -1344,11 +1581,26 @@ export async function askTutor(params: TutorRequest): Promise<TutorResponse> {
       { role: 'user', content: question },
     ];
     try {
-      const content = await requestCompletion(config, messages, (text) => notifyChunk(onChunk, text));
-      return { ...metadata, content, usedOnlineAI: true, isFallbackNotice: false };
+      const res = await requestProseWithAutoContinue({
+        config,
+        messages,
+        onChunk,
+        options: { maxTokens: 4_096, temperature: 0.45 },
+        maxContinuations: 2,
+      });
+      if (res.content) {
+        const finalContent = res.wasTruncated
+          ? `${res.content}\n\n> *（上游模型单次输出达到上限，已自动续写仍未完全收尾；你可以直接回复「继续」让我接着讲完。）*`
+          : res.content;
+        notifyChunk(onChunk, finalContent);
+        return { ...metadata, content: finalContent, usedOnlineAI: true, isFallbackNotice: false };
+      }
     } catch {
       try {
-        const content = await requestCompletion(config, messages);
+        const content = await requestCompletion(config, messages, undefined, {
+          timeoutMs: isHeavyOrThinkingModel(config.model) ? 135_000 : 85_000,
+          maxTokens: 4_096,
+        });
         notifyChunk(onChunk, content);
         return { ...metadata, content, usedOnlineAI: true, isFallbackNotice: false };
       } catch {
@@ -1394,6 +1646,7 @@ export async function digDeeperPrerequisite(params: {
   const existingTitles = [targetNode.title, ...(targetNode.prerequisites ?? []).map((p) => p.title)].join('、');
 
   if (isOnlineAIReady(config)) {
+    const isHeavy = isHeavyOrThinkingModel(config.model);
     try {
       const { content } = await requestCompletionWithMeta(
         config,
@@ -1422,8 +1675,15 @@ export async function digDeeperPrerequisite(params: {
 ${detailedMaterial}`,
           },
         ],
-        undefined,
-        { timeoutMs: 45_000, maxTokens: 1_500, jsonMode: true, temperature: 0.35 },
+        () => undefined,
+        {
+          timeoutMs: isHeavy ? 115_000 : 65_000,
+          stallTimeoutMs: isHeavy ? 48_000 : 30_000,
+          maxTokens: 1_800,
+          jsonMode: false,
+          temperature: 0.35,
+          disableThinking: true,
+        },
       );
       const parsed = extractModelJson(content);
       const generated = modelPrerequisite(parsed, level);
@@ -1456,7 +1716,7 @@ export async function expandConceptPrerequisites(params: {
   if (!isOnlineAIReady(config)) {
     return { error: '请先在右上角配置并保存一个在线 AI 模型后再深度扩写详解。' };
   }
-  const detailedMaterial = buildDetailedCourseMaterial(course, [concept], 0, 6_200);
+  const detailedMaterial = buildDetailedCourseMaterial(course, [concept], 0, 4_200);
 
   const systemPrompt =
     '你是经验丰富的中国高校工科/理工科期末命题教授。请严格只输出一个合法 JSON 对象（不要额外解释文字，JSON 字符串不要含未转义反斜杠）。你的唯一任务是把指定单个考点写得**极其详尽、条理清晰、干货拉满**，像学霸手写期末高分笔记一样，绝不允许一两句话敷衍！';
@@ -2301,6 +2561,7 @@ export async function generateMoreQuizzes(params: {
     const baseRound = Math.floor(course.quizzes.length / targetCount);
     const normalizedBaseUrl = config.baseUrl.trim();
     const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(normalizedBaseUrl);
+    const isHeavyModel = isHeavyOrThinkingModel(config.model);
     const isLargePool = course.quizzes.length >= 12 || Boolean(focusConceptId);
 
     const systemPrompt =
@@ -2426,8 +2687,8 @@ ${recentExisting}`;
           messages,
           processStreamText,
           {
-            timeoutMs: isZhipu ? 58_000 : 50_000,
-            stallTimeoutMs: isZhipu ? 20_000 : 22_000,
+            timeoutMs: isHeavyModel ? 135_000 : isZhipu ? 62_000 : 75_000,
+            stallTimeoutMs: isHeavyModel ? 50_000 : isZhipu ? 22_000 : 32_000,
             maxTokens,
             jsonMode: false,
             temperature: opts.temperature,
@@ -2449,7 +2710,7 @@ ${recentExisting}`;
         if (batchAccepted === 0 && isStreamCompatErr) {
           try {
             const { content } = await requestCompletionWithMeta(config, messages, undefined, {
-              timeoutMs: 48_000,
+              timeoutMs: isHeavyModel ? 115_000 : 65_000,
               maxTokens,
               jsonMode: true,
               temperature: opts.temperature,
@@ -2467,10 +2728,10 @@ ${recentExisting}`;
     };
 
     // Fast path:
-    // - Non-Zhipu endpoints handle 2 concurrent streams smoothly -> split with dedup buffer (~2x faster!)
-    // - Zhipu free pool enforces strict concurrency -> 1 streamlined streamed call with 1-2 extra buffer items
-    //   (streamAbort stops early the instant targetCount unique questions are accepted!)
-    if (!isZhipu && targetCount >= 4) {
+    // - Fast non-Zhipu endpoints handle 2 concurrent streams smoothly -> split with dedup buffer (~2x faster!)
+    // - Zhipu free pool & heavy flagship/thinking models (e.g. qwen3-max / reasoner) avoid concurrent queueing
+    //   by running 1 streamlined streamed call with 1-2 extra buffer items (streamAbort stops as soon as 5 arrive!)
+    if (!isZhipu && !isHeavyModel && targetCount >= 4) {
       const firstHalf = Math.ceil(targetCount / 2) + (isLargePool ? 1 : 0); // 3 or 4
       const secondHalf = targetCount - Math.ceil(targetCount / 2) + 1;     // 3
       const halfConceptsA = pickBatchConcepts(0, 3);
@@ -2685,7 +2946,7 @@ export async function explainQuizQuestionWithAI(params: {
         .join('\n')
     : '';
 
-  const slideMaterial = buildDetailedCourseMaterial(course, concept ? [concept] : [], 0, 4_800);
+  const slideMaterial = buildDetailedCourseMaterial(course, concept ? [concept] : [], 0, 3_200);
 
   const messages: CompletionMessage[] = [
     {
@@ -2695,7 +2956,7 @@ export async function explainQuizQuestionWithAI(params: {
 1. 用自然流畅的简体中文，公式或符号请使用标准 LaTeX（行内用 $...$，独立公式用 $$...$$）。
 2. 紧扣下方本课课件资料中的具体定义、引脚、地址、参数、时序或定理，不要空泛套话。
 3. **以客观真理和本课课件为最高准绳**：请先独立核查题目给定的标准答案「${correctLetter}」及原有简析是否与客观原理/课件事实一致！如果发现原题标答本身存在事实错误（例如把加1写成减1、把正确标成错误等），请务必在开头醒目标注「⚠️ **纠偏提醒**：原题标答有误，正确结论应为……」，绝不能为了迎合错误标答而强行编造错误解释！
-4. 结构清晰、重点加粗，不要输出 JSON 或多余寒暄。`,
+4. 结构清晰、精炼直击重点（全文控制在 450–900 字，确保完整写完三板块不冗余、不中途断句），不要输出 JSON 或多余寒暄。`,
     },
     {
       role: 'user',
@@ -2727,27 +2988,32 @@ ${slideMaterial}`,
 
   let lastError = '';
   try {
-    const res = await requestCompletionWithMeta(
+    const res = await requestProseWithAutoContinue({
       config,
       messages,
-      (accumulated) => {
-        const cleaned = stripThinkTags(accumulated);
-        if (cleaned) notifyChunk(onChunk, cleaned);
+      onChunk,
+      options: {
+        maxTokens: 4_096,
+        timeoutMs: isHeavyOrThinkingModel(config.model) ? 160_000 : 115_000,
+        stallTimeoutMs: isHeavyOrThinkingModel(config.model) ? 50_000 : 38_000,
+        temperature: 0.3,
       },
-      { maxTokens: 3_200, timeoutMs: 75_000, temperature: 0.3 },
-    );
-    const cleaned = stripThinkTags(res.content).trim();
-    if (cleaned) {
-      notifyChunk(onChunk, cleaned);
-      return { content: cleaned, usedOnlineAI: true, usedModel: res.usedModel };
+      maxContinuations: 2,
+    });
+    if (res.content) {
+      const finalContent = res.wasTruncated
+        ? `${res.content}\n\n> *（注：上游接口输出达到上限，已尝试自动续写；可点右上角「重新解析」或点击下方「去问搭子继续追问」补全剩余推导。）*`
+        : res.content;
+      notifyChunk(onChunk, finalContent);
+      return { content: finalContent, usedOnlineAI: true, usedModel: res.usedModel };
     }
   } catch (err) {
     lastError = err instanceof Error ? err.message : '流式请求失败';
     // Retry once without streaming in case the upstream endpoint has SSE issues
     try {
       const res = await requestCompletionWithMeta(config, messages, undefined, {
-        maxTokens: 3_200,
-        timeoutMs: 85_000,
+        maxTokens: 4_096,
+        timeoutMs: isHeavyOrThinkingModel(config.model) ? 140_000 : 95_000,
         temperature: 0.3,
       });
       const cleaned = stripThinkTags(res.content).trim();
@@ -2821,11 +3087,14 @@ ${slideMaterial}`,
   ];
 
   try {
-    const { content } = await requestCompletionWithMeta(config, messages, undefined, {
-      timeoutMs: 55_000,
+    const isHeavy = isHeavyOrThinkingModel(config.model);
+    const { content } = await requestCompletionWithMeta(config, messages, () => undefined, {
+      timeoutMs: isHeavy ? 115_000 : 75_000,
+      stallTimeoutMs: isHeavy ? 48_000 : 32_000,
       maxTokens: 1_800,
-      jsonMode: true,
+      jsonMode: false,
       temperature: 0.1,
+      disableThinking: true,
     });
     const parsed = extractModelJson(content);
     if (!isRecord(parsed)) {
@@ -2976,26 +3245,68 @@ async function askForJsonStrict(
     { role: 'user', content: userPrompt },
   ];
   const isZhipu = config.provider === 'zhipu' || /bigmodel\.cn/iu.test(config.baseUrl.trim());
+  const isHeavy = isHeavyOrThinkingModel(config.model);
   try {
-    // Use SSE streaming + stall watchdog so live responses never idle-timeout and stuck free nodes failover in ~22s
-    const { content, usedModel } = await requestCompletionWithMeta(
+    // Use SSE streaming + stall watchdog; give heavy flagship/thinking models (e.g. qwen3-max / reasoner) ample headroom
+    const firstRes = await requestCompletionWithMeta(
       config,
       messages,
       () => undefined,
       {
-        timeoutMs: isZhipu ? 72_000 : 62_000,
-        stallTimeoutMs: isZhipu ? 22_000 : 24_000,
+        timeoutMs: isHeavy ? 145_000 : isZhipu ? 72_000 : 95_000,
+        stallTimeoutMs: isHeavy ? 52_000 : isZhipu ? 24_000 : 35_000,
         maxTokens,
         jsonMode: false,
         temperature,
         disableThinking: true,
       },
     );
-    const parsed = extractModelJson(content);
-    if (parsed === null) {
-      return { data: null, usedModel, error: `模型 ${usedModel} 返回内容未完整闭合为 JSON` };
+    let combined = firstRes.content;
+    let parsed = firstRes.truncated ? null : extractModelJson(combined);
+
+    // If JSON output was cut off by max_tokens / mid-stream truncation, run 1 seamless JSON continuation pass
+    if (parsed === null && (firstRes.truncated || combined.trim().length >= 80)) {
+      try {
+        const contRes = await requestCompletionWithMeta(
+          config,
+          [
+            ...messages,
+            { role: 'assistant', content: combined },
+            {
+              role: 'user',
+              content:
+                '你刚才输出的 JSON 在中途被截断了。请紧接着最后一个字符无缝补全剩余未闭合的 JSON（不要重复已输出部分，不要输出额外解释文字或 Markdown 围栏）。',
+            },
+          ],
+          () => undefined,
+          {
+            timeoutMs: isHeavy ? 95_000 : 65_000,
+            stallTimeoutMs: isHeavy ? 45_000 : 30_000,
+            maxTokens: Math.max(2_000, Math.floor(maxTokens * 0.7)),
+            jsonMode: false,
+            temperature,
+            disableThinking: true,
+          },
+        );
+        const merged = mergeContinuation(combined, stripThinkTags(contRes.content));
+        const mergedParsed = extractModelJson(merged);
+        if (mergedParsed !== null) {
+          combined = merged;
+          parsed = mergedParsed;
+        }
+      } catch {
+        // Fall through to best-effort parse of original prefix below
+      }
     }
-    return { data: parsed, usedModel };
+
+    if (parsed === null) {
+      parsed = extractModelJson(combined);
+    }
+
+    if (parsed === null) {
+      return { data: null, usedModel: firstRes.usedModel, error: `模型 ${firstRes.usedModel} 返回内容未完整闭合为 JSON` };
+    }
+    return { data: parsed, usedModel: firstRes.usedModel };
   } catch (err) {
     const msg = err instanceof Error ? err.message : '在线 AI 请求失败';
     if (/流式响应格式有误|未返回有效的流式正文/u.test(msg)) {
@@ -3005,7 +3316,7 @@ async function askForJsonStrict(
           messages,
           undefined,
           {
-            timeoutMs: 60_000,
+            timeoutMs: isHeavy ? 120_000 : 75_000,
             maxTokens,
             jsonMode: true,
             temperature,
